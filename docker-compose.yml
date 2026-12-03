@@ -105,6 +105,12 @@ services:
 
   pushgateway:
     image: prom/pushgateway:v1.11.1
+    # Keep pushed metrics across restarts. Without this, a restart wipes the watermark metric
+    # and the freshness alert goes quiet instead of firing (rules can't fire on missing data).
+    command: ["--persistence.file=/data/metrics.db", "--persistence.interval=30s"]
+    user: root  # local dev: the named volume is root-owned; the image's default user is nobody
+    volumes:
+      - pgwdata:/data
     ports: ["9091:9091"]
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:9091/-/healthy"]
@@ -140,5 +146,6 @@ services:
 
 volumes:
   crmdata:
+  pgwdata:
   pgdata:
   s3data:

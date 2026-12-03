@@ -1,5 +1,5 @@
 .PHONY: help up down clean ps logs test lint format land show load reprocess full-reload state psql star benchmark-load benchmark-queries \
-	demo-silent-failure demo-schema-drift benchmark dag-check dag-test init-watermark unpause pause runs rerun-hour backfill
+	demo-silent-failure demo-schema-drift benchmark dag-check dag-test init-watermark unpause pause runs rerun-hour backfill test-alerts
 
 # Local-dev settings for commands run on the host (compose sets the same inside containers).
 export CRM_API_URL ?= http://localhost:8000
@@ -109,6 +109,13 @@ rerun-hour:  ## Clear one run so it runs again: make rerun-hour HOUR=2026-12-03T
 backfill:  ## Re-run a range of hours (DAG must be unpaused): make backfill FROM=... TO=...
 	$(AIRFLOW) backfill create --dag-id $(DAG) --from-date $(FROM) --to-date $(TO) \
 		--reprocess-behavior completed --max-active-runs 1
+
+PROMTOOL = docker run --rm -v "$(CURDIR)/monitoring/prometheus:/etc/prometheus:ro" \
+	-w /etc/prometheus/tests --entrypoint promtool prom/prometheus:v3.5.0
+
+test-alerts:  ## Check the Prometheus alert rules and run their unit tests (promtool)
+	$(PROMTOOL) check rules /etc/prometheus/rules/crm.yml
+	$(PROMTOOL) test rules crm_rules_test.yml
 
 demo-silent-failure:  ## Reproduce incident 1 (Phase 8)
 	@echo "Not built yet: arrives in Phase 8."

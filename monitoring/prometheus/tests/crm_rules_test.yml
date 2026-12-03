@@ -1,0 +1,164 @@
+# promtool unit tests for rules/crm.yml: feed fake time series, assert which alerts fire when.
+# Run: make test-alerts
+rule_files:
+  - ../rules/crm.yml
+evaluation_interval: 15s
+
+tests:
+  # Source clock moves 60 s per minute; the watermark is stuck. Lag passes 2 h at minute 120,
+  # pending from then, firing one minute later.
+  - interval: 1m
+    input_series:
+      - series: crm_source_now_timestamp_seconds{job="mock_crm",instance="mock-crm:8000"}
+        values: 1000+60x200
+      - series: crm_watermark_timestamp_seconds{job="crm_pipeline",kind="load"}
+        values: 1000x200
+    alert_rule_test:
+      - eval_time: 100m
+        alertname: CrmWatermarkLagHigh
+        exp_alerts: []
+      - eval_time: 125m
+        alertname: CrmWatermarkLagHigh
+        exp_alerts:
+          - exp_labels:
+              severity: page
+            exp_annotations:
+              summary: CRM data in the warehouse is more than 2 hours behind the source
+
+  # Healthy: the watermark keeps up with the source. Never fires.
+  - interval: 1m
+    input_series:
+      - series: crm_source_now_timestamp_seconds{job="mock_crm",instance="mock-crm:8000"}
+        values: 1000+60x200
+      - series: crm_watermark_timestamp_seconds{job="crm_pipeline",kind="load"}
+        values: 400+60x200
+    alert_rule_test:
+      - eval_time: 190m
+        alertname: CrmWatermarkLagHigh
+        exp_alerts: []
+
+  # The watermark metric vanished (e.g. Pushgateway lost its state): fires after 10 minutes.
+  - interval: 1m
+    input_series:
+      - series: up{job="mock_crm",instance="mock-crm:8000"}
+        values: 1x30
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: CrmWatermarkMetricMissing
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: CrmWatermarkMetricMissing
+        exp_alerts:
+          - exp_labels:
+              severity: page
+            exp_annotations:
+              summary: No load has reported a watermark (pipeline never ran, or metrics were lost)
+
+  - interval: 1m
+    input_series:
+      - series: up{job="mock_crm",instance="mock-crm:8000"}
+        values: 1 1 0 0 0 0 0
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: CrmSourceUnreachable
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: CrmSourceUnreachable
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: mock_crm
+              instance: mock-crm:8000
+            exp_annotations:
+              summary: Prometheus can't scrape the CRM API, so freshness can't be computed
+
+  # Empty-run streak 0, 1, 2 (one value per hourly run, sampled every 20 minutes).
+  - interval: 20m
+    input_series:
+      - series: crm_consecutive_empty_runs{job="crm_pipeline",kind="load"}
+        values: 0 0 0 1 1 1 2 2 2
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: CrmZeroRowsTwoRuns
+        exp_alerts: []
+      - eval_time: 140m
+        alertname: CrmZeroRowsTwoRuns
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: crm_pipeline
+              kind: load
+            exp_annotations:
+              summary: The last 2 or more hourly runs loaded zero rows
+
+  - interval: 1m
+    input_series:
+      - series: crm_run_quarantine_ratio{job="crm_pipeline",kind="load"}
+        values: 0.005 0.005 0.02 0.02
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: CrmQuarantineRateHigh
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: CrmQuarantineRateHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: crm_pipeline
+              kind: load
+            exp_annotations:
+              summary: More than 1% of the latest run's records failed the schema contract
+
+  # A failure newer than the last success fires; the next success resolves it.
+  - interval: 1m
+    input_series:
+      - series: crm_last_success_timestamp_seconds{job="crm_pipeline",kind="success"}
+        values: 1000 1000 1000 1000 3000 3000
+      - series: crm_task_last_failure_timestamp_seconds{job="crm_pipeline",kind="failure",dag_id="crm_customers_hourly",task_id="validate"}
+        values: _ _ 2000 2000 2000 2000
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: CrmDagTaskFailed
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: CrmDagTaskFailed
+        exp_alerts:
+          - exp_labels:
+              severity: page
+            exp_annotations:
+              summary: A crm_customers_hourly task failed after all retries and no run has succeeded since
+      - eval_time: 5m
+        alertname: CrmDagTaskFailed
+        exp_alerts: []
+
+  # A failure before any success ever: still fires (the `unless` branch).
+  - interval: 1m
+    input_series:
+      - series: crm_task_last_failure_timestamp_seconds{job="crm_pipeline",kind="failure",dag_id="crm_customers_hourly",task_id="extract"}
+        values: 500 500 500
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: CrmDagTaskFailed
+        exp_alerts:
+          - exp_labels:
+              severity: page
+            exp_annotations:
+              summary: A crm_customers_hourly task failed after all retries and no run has succeeded since
+
+  - interval: 1m
+    input_series:
+      - series: crm_dq_check_passed{job="crm_pipeline",kind="dq",check="volume_nonzero",severity="warn"}
+        values: 1 1 0 0
+      - series: crm_dq_check_passed{job="crm_pipeline",kind="dq",check="freshness",severity="error"}
+        values: 1 1 1 1
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: CrmDqWarning
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: crm_pipeline
+              kind: dq
+              check: volume_nonzero
+            exp_annotations:
+              summary: A warning-level data-quality check failed on the latest run

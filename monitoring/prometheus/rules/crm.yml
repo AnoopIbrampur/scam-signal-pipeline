@@ -1,0 +1,77 @@
+# Alert rules for the CRM pipeline. Prometheus checks them every 15 s (prometheus.yml).
+# Unit-tested with promtool: monitoring/prometheus/tests/crm_rules_test.yml (`make test-alerts`).
+#
+# A rule only fires on data that EXISTS: if a metric disappears, `expr` returns nothing and
+# the alert goes quiet. That's the silent-failure pattern again, so each key input also has
+# an "is it missing?" rule.
+groups:
+  - name: crm_pipeline
+    rules:
+      # Freshness: how far the warehouse is behind the SOURCE's clock. In wall-clock mode the
+      # source clock is real time, so this also catches a dead scheduler (nothing pushes, the
+      # source clock keeps moving). Production would use time() instead of the source clock;
+      # here the mock's simulated clock lets the incident demo fast-forward hours.
+      - alert: CrmWatermarkLagHigh
+        expr: max(crm_source_now_timestamp_seconds) - max(crm_watermark_timestamp_seconds) > 7200
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: CRM data in the warehouse is more than 2 hours behind the source
+
+      - alert: CrmWatermarkMetricMissing
+        expr: absent(crm_watermark_timestamp_seconds)
+        for: 10m
+        labels:
+          severity: page
+        annotations:
+          summary: No load has reported a watermark (pipeline never ran, or metrics were lost)
+
+      - alert: CrmSourceUnreachable
+        expr: up{job="mock_crm"} == 0
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: Prometheus can't scrape the CRM API, so freshness can't be computed
+
+      # Volume: one empty hour can be real; two in a row is a pattern.
+      - alert: CrmZeroRowsTwoRuns
+        expr: crm_consecutive_empty_runs >= 2
+        labels:
+          severity: page
+        annotations:
+          summary: The last 2 or more hourly runs loaded zero rows
+
+      - alert: CrmQuarantineRateHigh
+        expr: crm_run_quarantine_ratio > 0.01
+        labels:
+          severity: warning
+        annotations:
+          summary: More than 1% of the latest run's records failed the schema contract
+
+      # "Did it run?": a task failed for good more recently than the last fully successful run.
+      # (Labels are aggregated away so the two metrics can be compared directly.)
+      - alert: CrmDagTaskFailed
+        expr: >
+          max(crm_task_last_failure_timestamp_seconds) > max(crm_last_success_timestamp_seconds)
+          or (max(crm_task_last_failure_timestamp_seconds)
+              unless max(crm_last_success_timestamp_seconds))
+        labels:
+          severity: page
+        annotations:
+          summary: A crm_customers_hourly task failed after all retries and no run has succeeded since
+
+      - alert: CrmDeadlineMissed
+        expr: time() - max(crm_dagrun_last_deadline_miss_timestamp_seconds) < 3600
+        labels:
+          severity: warning
+        annotations:
+          summary: A DAG run missed its deadline (still running 45 min after being queued) in the last hour
+
+      - alert: CrmDqWarning
+        expr: crm_dq_check_passed{severity="warn"} == 0
+        labels:
+          severity: warning
+        annotations:
+          summary: A warning-level data-quality check failed on the latest run
