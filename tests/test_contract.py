@@ -36,7 +36,9 @@ def test_v1_record_passes_and_is_normalised():
     assert row["contains_payment_request"] is True
 
 
-def test_v2_record_is_quarantined_with_every_reason():
+def test_v2_record_is_quarantined_with_every_reason(monkeypatch):
+    """The contract itself, without the incident-2 adapter (pipeline/normalize.py)."""
+    monkeypatch.setenv("SCHEMA_V2_ADAPTER", "0")
     valid, rejected = validate_records([V2])
     assert valid == []
     reason = rejected[0]["reason"]
