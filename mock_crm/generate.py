@@ -35,6 +35,7 @@ REGIONS = ["northeast", "southeast", "midwest", "southwest", "west", "northwest"
 # Synthetic per-region risk, so "top risky regions" (Phase 5) has a real answer to find.
 REGION_RISK = {"southeast": 0.5, "southwest": 0.3, "west": 0.2}
 UPDATE_FRACTION = 0.12  # share of records that get a second version later
+PHONE_CHANGE_FRACTION = 0.03  # share of customers whose phone number changes mid-timeline
 # Late arrivals: a version stamped updated_at=10:58 that only becomes visible (commits) at
 # 11:04, like a long database transaction in the real CRM. 1% of versions, 1-10 minutes late.
 LATE_FRACTION = 0.01
@@ -71,6 +72,19 @@ class Customer:
     customer_id: str
     phone: str
     account_created: datetime
+    # A few customers switch phone number partway through (SCD type 2 in Phase 5).
+    new_phone: str | None = None
+    phone_changed_at: datetime | None = None
+
+    def phone_at(self, when: datetime) -> str:
+        if self.phone_changed_at is not None and when >= self.phone_changed_at:
+            return self.new_phone or self.phone
+        return self.phone
+
+    def days_since_phone_change(self, when: datetime) -> float | None:
+        if self.phone_changed_at is None or when < self.phone_changed_at:
+            return None
+        return (when - self.phone_changed_at).total_seconds() / 86_400
 
 
 def fake_phone(rng: random.Random) -> str:
@@ -92,7 +106,12 @@ def random_time(rng: random.Random, start: datetime, span_s: float) -> datetime:
 
 
 def scam_probability(
-    channel: str, region: str, num_links: int, payment: int, account_age_days: int
+    channel: str,
+    region: str,
+    num_links: int,
+    payment: int,
+    account_age_days: int,
+    days_since_phone_change: float | None = None,
 ) -> float:
     """Synthetic ground truth: a logistic model, so a classifier (Phase 9) has signal to find.
 
@@ -104,19 +123,29 @@ def scam_probability(
     z += 1.0 if account_age_days < 30 else 0.0
     z += 0.7 if channel in ("sms", "email") else 0.0
     z += REGION_RISK.get(region, 0.0)
+    # Account takeover pattern: contact soon after the phone number on the account changed.
+    if days_since_phone_change is not None and days_since_phone_change < 7:
+        z += 1.5
     return 1 / (1 + math.exp(-z))
 
 
-def make_customers(rng: random.Random, n: int, timeline_start: datetime) -> list[Customer]:
+def make_customers(
+    rng: random.Random, n: int, timeline_start: datetime, span_s: float
+) -> list[Customer]:
     customers = []
     for i in range(n):
         # Accounts opened up to ~5 years before the timeline; a slice are brand new.
         days_before = rng.choice([rng.randint(0, 20), rng.randint(0, 5 * 365)])
+        changes = rng.random() < PHONE_CHANGE_FRACTION
         customers.append(
             Customer(
                 customer_id=f"cus_{i:07d}",
                 phone=fake_phone(rng),
                 account_created=timeline_start - timedelta(days=days_before),
+                new_phone=fake_phone(rng) if changes else None,
+                phone_changed_at=(
+                    timeline_start + timedelta(seconds=rng.random() * span_s) if changes else None
+                ),
             )
         )
     return customers
@@ -136,14 +165,17 @@ def make_record(rng: random.Random, i: int, created: datetime, cust: Customer) -
     num_links = min(int(rng.expovariate(1.6)), 12)
     payment = 1 if rng.random() < 0.08 else 0
     age = max(0, (created - cust.account_created).days)
-    is_scam = 1 if rng.random() < scam_probability(channel, region, num_links, payment, age) else 0
+    p_scam = scam_probability(
+        channel, region, num_links, payment, age, cust.days_since_phone_change(created)
+    )
+    is_scam = 1 if rng.random() < p_scam else 0
     # Scams tend to be short texts with a link, legit contacts longer conversations.
     base_len = rng.randint(40, 400) if is_scam else rng.randint(80, 3000)
     return {
         "record_id": f"rec_{i:09d}",
         "version": 1,
         "customer_id": cust.customer_id,
-        "customer_phone": cust.phone,
+        "customer_phone": cust.phone_at(created),
         "channel": channel,
         "agent_id": f"agt_{rng.randint(1, 500):04d}",
         "region": region,
@@ -227,7 +259,7 @@ def generate(
     conn = sqlite3.connect(tmp)
     conn.executescript("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;" + SCHEMA_SQL)
 
-    customers = make_customers(rng, max(10, size // 10), start)
+    customers = make_customers(rng, max(10, size // 10), start, span_s)
     batch: list[tuple] = []
     versions = 0
     for i in range(size):
