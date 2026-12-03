@@ -26,6 +26,7 @@ from pipeline import alerts, logs, metrics, quality, star
 from pipeline import tasks as t
 from pipeline import warehouse as wh
 from pipeline.contract import ContractViolation
+from pipeline.extract import buggy_swallow_errors
 from pipeline.incremental import RunConfig
 from pipeline.storage import S3Store
 from pipeline.timeutil import parse_utc
@@ -85,7 +86,7 @@ def on_task_failure(context: dict) -> None:
 
 default_args = {
     "owner": "data-eng",
-    "retries": 3,
+    "retries": int(os.getenv("CRM_TASK_RETRIES", "3")),  # the incident demos set 0, for speed
     "retry_delay": timedelta(minutes=1),
     "retry_exponential_backoff": 2.0,  # 1, 2, 4 min (+ jitter), in Airflow 3.3 a multiplier
     "max_retry_delay": timedelta(minutes=10),
@@ -164,7 +165,7 @@ with DAG(
     @task
     def advance_watermark(merged: dict, checked: dict, landed: dict) -> dict:
         conn, run_id = wh.connect(), _run_id()
-        wm = t.advance_watermark(conn, run_id, merged["max_updated_at"])
+        wm = t.advance_watermark(conn, run_id, merged["max_updated_at"], landed["window_end"])
         wh.finish_run(
             conn,
             run_id,
@@ -208,7 +209,11 @@ with DAG(
             wh.connect(), run_id, _hour(), ctx["data_interval_end"], MAX_STALENESS
         )
         metrics.safe(metrics.push_dq, results)  # pushed BEFORE failing, so Grafana sees why
-        quality.enforce(results)  # raises on any error-severity check
+        if buggy_swallow_errors():
+            # INCIDENT 1 REPRODUCTION: the original pipeline had no data checks at all.
+            log.warning("buggy mode: data-quality results recorded but not enforced")
+        else:
+            quality.enforce(results)  # raises on any error-severity check
         started = ctx["dag_run"].start_date
         metrics.safe(metrics.push_success, (datetime.now(UTC) - started).total_seconds())
         return {r.check: r.passed for r in results}

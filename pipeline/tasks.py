@@ -27,7 +27,7 @@ import psycopg
 from pipeline import quality
 from pipeline import warehouse as wh
 from pipeline.contract import check_quarantine_rate, validate_records
-from pipeline.extract import CrmClient
+from pipeline.extract import CrmClient, buggy_swallow_errors
 from pipeline.land import (
     SUMMARY_KEYS,
     NoBatchError,
@@ -241,7 +241,12 @@ def merge(conn: psycopg.Connection, run_id: str, expected_rows: int) -> dict:
     }
 
 
-def advance_watermark(conn: psycopg.Connection, run_id: str, max_updated_at: str | None) -> dict:
+def advance_watermark(
+    conn: psycopg.Connection,
+    run_id: str,
+    max_updated_at: str | None,
+    window_end: str | None = None,
+) -> dict:
     """Move the watermark to the newest updated_at actually LOADED, never to the window end.
 
     An empty batch (outage, silent failure) therefore leaves the watermark where it was,
@@ -249,7 +254,12 @@ def advance_watermark(conn: psycopg.Connection, run_id: str, max_updated_at: str
     """
     before = wh.get_watermark(conn)
     after = before
-    if max_updated_at is not None:
+    if buggy_swallow_errors() and window_end is not None:
+        # INCIDENT 1 REPRODUCTION (demo only): the original moved the watermark to the end of
+        # the window it ASKED for, whatever came back. An empty batch skipped that window forever.
+        log.error("buggy mode: watermark set to window end", window_end=window_end)
+        after = wh.advance_watermark(conn, parse_utc(window_end), run_id)
+    elif max_updated_at is not None:
         after = wh.advance_watermark(conn, parse_utc(max_updated_at), run_id)
     log.info("watermark", before=str(before), after=str(after))
     return {

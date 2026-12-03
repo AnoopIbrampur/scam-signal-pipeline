@@ -15,7 +15,7 @@ from mock_crm.generate import generate
 from pipeline import tasks
 from pipeline import warehouse as wh
 from pipeline.contract import ContractViolation
-from pipeline.extract import CrmClient
+from pipeline.extract import CrmClient, TransientAPIError
 from pipeline.incremental import QUARANTINE, RunConfig, extraction_window, full_reload, run_hour
 from pipeline.land import read_batch, read_manifest
 from pipeline.storage import MemoryStore
@@ -214,7 +214,9 @@ def test_empty_batch_leaves_watermark_alone(conn, api):
     assert wh.get_watermark(conn) == wm  # didn't jump to the window end
 
 
-def test_schema_drift_fails_loudly_and_loads_nothing(conn, api):
+def test_schema_drift_fails_loudly_and_loads_nothing(conn, api, monkeypatch):
+    """Before the fix (adapter off): v2 breaks the contract, nothing is loaded."""
+    monkeypatch.setenv("SCHEMA_V2_ADAPTER", "0")
     store = MemoryStore()
     at(api, DAY_START + timedelta(hours=2))
     run_hour(DAY_START, store=store, conn=conn, client=client(api))
@@ -374,3 +376,59 @@ def test_rerun_a_day_later_keeps_core_but_raw_shows_todays_api_view(conn, api):
     assert len(after_records) <= len(before_records)
     assert s.counts.inserted == 0 and s.counts.updated == 0
     assert target(conn) == before
+
+
+def test_after_the_fix_drifted_hours_reprocess_from_s3_to_the_same_rows(conn, api, monkeypatch):
+    """Incident 2 end to end: drift fails the run, the fix is deployed, the failed hour is
+    reprocessed from S3 alone, and the warehouse matches what v1 would have loaded."""
+    hour = DAY_START + timedelta(hours=1)
+    at(api, DAY_START + timedelta(hours=2))
+    # what a v1 load of these two hours looks like
+    run_hour(DAY_START, store=MemoryStore(), conn=conn, client=client(api))
+    run_hour(hour, store=MemoryStore(), conn=conn, client=client(api))
+    expected = conn.execute(SNAPSHOT_COLS).fetchall()
+    conn.execute("TRUNCATE core.customer_interactions")
+    conn.execute("TRUNCATE ops.pipeline_state")
+
+    store = MemoryStore()
+    monkeypatch.setenv("SCHEMA_V2_ADAPTER", "0")  # the code before the fix
+    run_hour(DAY_START, store=store, conn=conn, client=client(api))
+    api.state.chaos.schema_version = 2
+    with pytest.raises(ContractViolation):
+        run_hour(hour, store=store, conn=conn, client=client(api))
+
+    monkeypatch.setenv("SCHEMA_V2_ADAPTER", "1")  # deploy the fix
+    requests_before = api.state.counts["requests"]
+    s = run_hour(hour, store=store, conn=conn, reprocess=True)  # from S3, no client at all
+    assert api.state.counts["requests"] == requests_before
+    assert s.quarantined == 0 and s.valid > 0
+    assert conn.execute(SNAPSHOT_COLS).fetchall() == expected  # same rows, no duplicates
+
+
+def test_buggy_mode_reproduces_the_silent_failure(conn, api, monkeypatch):
+    """BUGGY_SWALLOW_ERRORS=1: an outage gives green runs, a watermark that jumps forward,
+    and a permanent hole once the API recovers. The fixed code raises instead."""
+    store = MemoryStore()
+    at(api, DAY_START + timedelta(hours=1, minutes=5))
+    run_hour(DAY_START, store=store, conn=conn, client=client(api))
+
+    api.state.chaos.outage = True  # HTTP 500s
+    fast = CrmClient("http://crm", transport=httpx.ASGITransport(app=api), max_attempts=2)
+    with pytest.raises(TransientAPIError):  # the fixed code: the outage is an error
+        run_hour(DAY_START + timedelta(hours=1), store=MemoryStore(), conn=conn, client=fast)
+
+    monkeypatch.setenv("BUGGY_SWALLOW_ERRORS", "1")
+    at(api, DAY_START + timedelta(hours=2, minutes=5))
+    s = run_hour(DAY_START + timedelta(hours=1), store=store, conn=conn, client=fast)
+    assert s.extracted == 0  # "success" with nothing
+    assert wh.get_watermark(conn) == DAY_START + timedelta(hours=2)  # jumped to window end
+
+    api.state.chaos.outage = False
+    at(api, DAY_START + timedelta(hours=3, minutes=5))
+    run_hour(DAY_START + timedelta(hours=2), store=store, conn=conn, client=client(api))
+    hole = conn.execute(
+        "SELECT COUNT(*) FROM core.customer_interactions "
+        "WHERE updated_at >= %s AND updated_at < %s",
+        (DAY_START + timedelta(hours=1), DAY_START + timedelta(hours=1, minutes=45)),
+    ).fetchone()[0]
+    assert hole == 0  # the outage hour's records never arrive (the lookback only covers 15 min)

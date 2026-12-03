@@ -15,6 +15,7 @@ with no data.
 from __future__ import annotations
 
 import asyncio
+import os
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -31,6 +32,12 @@ from tenacity import (
 )
 
 from pipeline.logs import get_logger
+
+
+def buggy_swallow_errors() -> bool:
+    """Replays incident 1's bugs (demo only; see tasks.advance_watermark too)."""
+    return os.getenv("BUGGY_SWALLOW_ERRORS") == "1"
+
 
 log = get_logger(__name__)
 
@@ -141,7 +148,16 @@ class CrmClient:
 
             async def one_window(a: datetime, b: datetime) -> list[list[dict]]:
                 async with semaphore:  # at most `concurrency` windows in flight
-                    return await self._fetch_window(client, a, b, stats)
+                    try:
+                        return await self._fetch_window(client, a, b, stats)
+                    except Exception as exc:
+                        if not buggy_swallow_errors():
+                            raise
+                        # INCIDENT 1 REPRODUCTION (BUGGY_SWALLOW_ERRORS=1, demo only): the
+                        # original code logged the error and carried on with no rows, so the
+                        # run "succeeded". Never enable this outside `make demo-silent-failure`.
+                        log.error("window failed; continuing with no rows", error=repr(exc))
+                        return []
 
             # gather runs all windows concurrently and raises if ANY of them fails.
             results = await asyncio.gather(

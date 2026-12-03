@@ -94,7 +94,9 @@ def run_hour(
         checked = tasks.validate(store, hour, run_id, cfg.max_quarantine_rate)
         tasks.load_staging(store, conn, hour, run_id)
         merged = tasks.merge(conn, run_id, checked["valid"])  # committed when this returns
-        wm = tasks.advance_watermark(conn, run_id, merged["max_updated_at"])
+        wm = tasks.advance_watermark(
+            conn, run_id, merged["max_updated_at"], window[1].isoformat() if window[1] else None
+        )
     except Exception as exc:
         wh.finish_run(
             conn,

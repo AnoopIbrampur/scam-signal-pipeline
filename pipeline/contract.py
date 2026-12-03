@@ -30,6 +30,8 @@ from pydantic import (
     model_validator,
 )
 
+from pipeline import normalize
+
 V1_TS_FORMAT = "%Y-%m-%d %H:%M:%S"
 NonNegInt = Annotated[StrictInt, Field(ge=0)]
 
@@ -102,11 +104,17 @@ def _reason(exc: ValidationError) -> str:
 
 
 def validate_records(records: list[dict]) -> tuple[list[dict], list[dict]]:
-    """Split a batch into (valid normalised rows, rejected entries with reasons)."""
+    """Split a batch into (valid normalised rows, rejected entries with reasons).
+
+    Known older/newer payload versions are mapped to v1 first (pipeline/normalize.py, the fix
+    for incident 2). Rejected entries keep the record exactly as it arrived.
+    """
+    adapt = normalize.adapter_enabled()
     valid, rejected = [], []
     for rec in records:
         try:
-            valid.append(CustomerInteraction.model_validate(rec).to_row())
+            shaped = normalize.normalize(rec) if adapt else rec
+            valid.append(CustomerInteraction.model_validate(shaped).to_row())
         except ValidationError as exc:
             rejected.append({"reason": _reason(exc), "record": rec})
     return valid, rejected
