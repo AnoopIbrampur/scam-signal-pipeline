@@ -341,3 +341,115 @@ blocking inside it.
 > exactly as slow as sequential. So: asyncio for lots of I/O, processes for CPU, never block the
 > event loop, and measure. In my Docker setup, SQLite reads actually got slower with more
 > threads, because of GIL hand-offs on every row."
+
+---
+
+## Phase 3: the raw landing zone (S3)
+
+Code: `pipeline/storage.py` (object-store interface), `pipeline/land.py` (partitions + manifest),
+`pipeline/cli.py`. Tests: `tests/test_land.py`. Try it: `make land HOUR=2026-12-01T00:00Z HOURS=24`,
+then `make show HOUR=2026-12-01T12:00Z`, or browse
+http://localhost:8888/buckets/raw/crm/customers/.
+
+### Why land raw data first
+Before validating or loading anything, save **exactly what the API sent** to cheap storage.
+- **Replay / reprocessing.** If a bug in validation or loading corrupts the warehouse, fix the
+  code and re-run from S3. You don't have to ask the API again, which may not be possible: the
+  API only shows the *current* version of each record, so yesterday's versions are gone. This is
+  exactly how the schema-drift incident gets fixed in Phase 8.
+- **Debugging.** "What did the source actually send at 14:00?" has a precise answer.
+- **Decoupling.** Extraction (talking to a flaky external API) and loading (talking to the
+  warehouse) can fail and retry independently.
+- **Audit.** For fraud data especially, you want a record of what was received and when.
+
+> **Q: Why not load straight from the API into the warehouse?**
+> Then the raw data only exists in its transformed form. Any bug downstream is unrecoverable,
+> and you can't reprocess without hitting the source again. A raw zone gives you replay,
+> debugging and an audit trail for almost no cost.
+
+### Why partition, and by what
+Data is stored under `dt=YYYY-MM-DD/hour=HH/` folders (Hive-style `key=value` names that Spark,
+Athena, Snowflake external tables etc. understand). Benefits:
+- **Pruning:** a job that needs one hour reads one folder, not the whole bucket.
+- **Idempotent re-runs:** each run owns exactly one partition, so re-running it just replaces
+  that partition.
+- **Lifecycle rules:** "move partitions older than 90 days to Glacier" is easy when age is in the
+  path.
+
+**Decision: partition by the run's logical hour (the batch), not by each record's own
+`updated_at`.** Partition `hour=14` means "what the 14:00 run received". If we partitioned by
+event time, a late-arriving record for 09:00 would have to be written into an old partition that
+an earlier run already "owns", and re-running one hour would touch many partitions. Batch
+partitioning keeps one run ↔ one partition. The manifest still records each batch's
+min/max `updated_at`.
+
+### Making S3 writes all-or-nothing: the manifest
+S3 has no transactions and no rename. If a run dies halfway, half its files are there. Our fix:
+1. Write part files under **new names** that include the run ID
+   (`part-20261201T1200Z-4bb4e922-00000.jsonl.gz`), so nothing the current batch uses is overwritten.
+2. Write `_manifest.json`. A single PUT is atomic, so **this is the commit**: from this moment, the
+   partition's contents are exactly the files it lists.
+3. Delete anything in the folder that the manifest doesn't list.
+
+Readers (validation, reprocessing) open the manifest and read **only** the files it lists,
+checking each file's SHA-256 and record count. So:
+- A crash before step 2: readers still see the previous complete batch. A test simulates exactly
+  this crash.
+- A crash after step 2: the new batch is live; the next run cleans up leftover files.
+- Re-running an hour: new manifest, old files deleted. Checked against the real local S3: the
+  12:00 partition went from `part-…168adcd4…` to `part-…4bb4e922…`, still 2,559 records, all
+  unique, still two objects in the folder.
+
+This "manifest as commit marker" idea is the core of table formats like Delta Lake and Apache
+Iceberg, just much simpler.
+
+> **Q: How do you make writes to S3 idempotent?**
+> Write to a deterministic location (the partition for that run's logical time), so a re-run
+> replaces it instead of adding to it. Make the swap atomic with a manifest or marker file that
+> readers trust, then clean up files the manifest doesn't reference.
+
+### What goes in the manifest
+Run ID, logical hour, the extraction window, record count, min/max `updated_at` (normalised to
+UTC), how many records look like schema v1 / v2 / unknown, how many had an unparseable
+`updated_at`, each file's size and checksum, and the extractor's stats (requests, retries, status
+codes). Landing **never rejects data**. A drifted record is counted and stored; deciding what's
+valid is Phase 4's job. An empty batch still gets a manifest with `record_count: 0`, because
+"the run happened and the API returned nothing" is very different from "the run never happened".
+That difference matters for the silent-failure incident.
+
+### File format and size: measured
+One real day (2026-12-01, 24 hourly runs) through the full API → S3 path:
+- 46,588 records: **16.5 MB** as JSON Lines, **1.54 MB** gzipped (**10.7x** smaller, ~33 bytes per
+  record).
+- 1,103 to 2,762 records per hour (the daily traffic pattern), one part file per hour.
+- 2 of the 24 runs hit a random 500 and retried successfully.
+
+Why **JSON Lines** (one record per line): it's append-friendly, streams line by line, and
+warehouses (Snowflake `COPY INTO`, BigQuery, Spark) load it directly. **gzip** because raw JSON
+repeats every field name on every line, so it compresses ~10x. Why **50,000 records per part**:
+thousands of tiny files are slow to list and process (the "small files problem"), while one
+giant file can't be read in parallel. In real lakes you'd aim for files of roughly 100 MB to 1 GB.
+At this scale even the backlog run is only a handful of parts.
+
+### What this would cost on real S3
+Using AWS list prices for S3 Standard in us-east-1 (roughly $0.023 per GB-month of storage,
+$0.005 per 1,000 PUT/LIST requests, $0.0004 per 1,000 GETs; check the AWS pricing page for
+current numbers) and our measured sizes:
+- **Storage:** 1.54 MB/day ≈ 46 MB/month. Keeping a full year ≈ 0.55 GB ≈ **$0.01/month**.
+- **Requests:** each hourly run makes about 4 calls (part PUT, manifest PUT, LIST, HEAD for the
+  bucket): 720 runs/month ≈ 2,900 requests ≈ **$0.015/month**.
+- Scale it 1,000x (2M records/hour) and it's still roughly $10–20/month for storage plus requests.
+  At that scale the real costs are the warehouse's compute, and data transfer if the warehouse
+  runs in a different region from the bucket (same region is free).
+
+> **Q: What does it cost to keep raw data in S3?**
+> Very little: compressed JSON is tens of bytes per record and storage is about $23 per TB per
+> month, falling with lifecycle rules (Infrequent Access, then Glacier). The things to watch are
+> request counts from many tiny files and cross-region transfer, not storage.
+
+### Simplifications noted
+- Run IDs are random per attempt. In Airflow (Phase 6) they'll include the DAG run so a file can
+  be traced back to the run that wrote it.
+- No S3 lifecycle rules or encryption settings locally. On AWS you'd turn on default encryption
+  (SSE-S3 or KMS), block public access, and add a lifecycle policy.
+- `make land` extracts exactly `[hour, hour+1h)`. Phase 4 switches to watermark + lookback.

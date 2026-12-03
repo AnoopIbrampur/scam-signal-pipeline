@@ -1,4 +1,13 @@
-.PHONY: help up down clean ps logs test lint format demo-silent-failure demo-schema-drift benchmark
+.PHONY: help up down clean ps logs test lint format land show demo-silent-failure demo-schema-drift benchmark
+
+# Local-dev settings for commands run on the host (compose sets the same inside containers).
+export CRM_API_URL ?= http://localhost:8000
+export S3_ENDPOINT_URL ?= http://localhost:8333
+export AWS_ACCESS_KEY_ID ?= localdev
+export AWS_SECRET_ACCESS_KEY ?= localdev-secret
+export AWS_DEFAULT_REGION ?= us-east-1
+export RAW_BUCKET ?= raw
+export PYTHONPATH := .
 
 help:  ## List targets
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-22s %s\n", $$1, $$2}'
@@ -37,6 +46,12 @@ format:  ## Auto-fix lint and formatting
 	uv run ruff check --fix .
 	uv run ruff format .
 
+land:  ## Extract + land raw: make land HOUR=2026-12-02T10:00Z [HOURS=24]
+	uv run python -m pipeline.cli extract-land --hour $(HOUR) --hours $(or $(HOURS),1)
+
+show:  ## Print an hour's manifest: make show HOUR=2026-12-02T10:00Z
+	uv run python -m pipeline.cli show --hour $(HOUR)
+
 demo-silent-failure:  ## Reproduce incident 1 (Phase 8)
 	@echo "Not built yet: arrives in Phase 8."
 
@@ -44,4 +59,4 @@ demo-schema-drift:  ## Reproduce incident 2 (Phase 8)
 	@echo "Not built yet: arrives in Phase 8."
 
 benchmark:  ## Concurrency benchmark (needs `make up`); writes docs/benchmarks.md
-	PYTHONPATH=. uv run python scripts/benchmark_concurrency.py
+	uv run python scripts/benchmark_concurrency.py
