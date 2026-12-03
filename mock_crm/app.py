@@ -83,8 +83,9 @@ def create_app(db_path: Path | None = None, seed: int | None = None) -> FastAPI:
     state = app.state
     state.rng = random.Random(seed)
     # ONE thread for all SQLite reads. Measured in this container: 8 threads querying SQLite
-    # at once dropped throughput from ~190 to ~12 queries/s (lock contention inside SQLite),
-    # while a single thread keeps ~190/s. The event loop still never blocks on the DB.
+    # at once dropped throughput ~18x (python -m mock_crm.sqlite_contention), mostly from
+    # per-row GIL hand-offs inside sqlite3. One thread avoids that; the event loop still
+    # never blocks on the DB.
     db_thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sqlite")
 
     def reset() -> None:

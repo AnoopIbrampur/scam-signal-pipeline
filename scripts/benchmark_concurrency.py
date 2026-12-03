@@ -120,7 +120,11 @@ def cpu_score(records: list[dict]) -> int:
 
 def sha_blobs(blobs: list[bytes]) -> int:
     """C code that RELEASES the GIL: hashlib on large buffers. Threads can run in parallel."""
-    return sum(hashlib.sha256(b).digest()[0] for b in blobs)
+    total = 0
+    for b in blobs:
+        for _ in range(15):  # repeat so the 1-thread baseline is ~1 s, long enough to time
+            total += hashlib.sha256(b).digest()[0]
+    return total
 
 
 def chunks(items: list, n: int) -> list[list]:
@@ -206,7 +210,7 @@ def cpu_benchmarks(records: list[dict], repeats: int) -> list[tuple]:
     blobs = [os.urandom(4 * 1024 * 1024) for _ in range(32)]  # 32 x 4 MB
     cases = [
         ("pure Python (FNV hash + regex)", cpu_score, records),
-        ("C code that releases the GIL (hashlib, 4 MB buffers)", sha_blobs, blobs),
+        ("C code that releases the GIL (hashlib, 4 MB buffers x15)", sha_blobs, blobs),
     ]
     rows = []
     for label, fn, items in cases:

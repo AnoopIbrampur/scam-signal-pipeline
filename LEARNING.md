@@ -213,10 +213,12 @@ checked one field would miss it.
 ### One concurrency detail (preview of Phase 2)
 The `/customers` handler is `async`. Artificial latency uses `await asyncio.sleep(...)`, which hands
 control back to the event loop so other requests are served meanwhile. The SQLite query blocks,
-so it runs on a worker thread (`run_in_threadpool`). Calling `time.sleep()` or a blocking DB call
-directly inside an `async def` would freeze **every** request on the server until it finished.
-The token bucket needs no lock: it runs on the single event-loop thread, and there is no `await`
-between "check tokens" and "take a token", so no other request can sneak in between.
+so it runs off the event loop, on **one dedicated DB thread** (`run_in_executor`). Why only one
+thread is a Phase 2 finding: in this container, SQLite slowed down badly with more threads.
+Calling `time.sleep()` or a blocking DB call directly inside an `async def` would freeze **every**
+request on the server until it finished. The token bucket needs no lock: it runs on the single
+event-loop thread, and there is no `await` between "check tokens" and "take a token", so no other
+request can sneak in between.
 
 ### Simplifications noted
 - The rate limit is global, not per client or API key. Real APIs usually limit per key.
@@ -282,24 +284,26 @@ large buffers, NumPy, most of zlib) can run in parallel on threads. (Python 3.13
 "free-threaded" build without the GIL; it's still opt-in.)
 
 **What our benchmark actually showed** (`docs/benchmarks.md`):
-- I/O with 100 ms latency per request: sequential **8.3 s**, threads **1.2–1.4 s**, asyncio
-  **1.5 s**. Both ~6x faster, roughly equal: both overlap the waiting.
-- With no latency, every approach took ~1.4 s. The server's single DB thread is the bottleneck,
-  so client-side concurrency had nothing left to overlap (Amdahl's law).
-- Pure-Python CPU work: 1 thread 9.4 s, 4 threads 8.9 s (**no gain, the GIL**), 4 processes
-  4.0 s (**2.4x**; not 4x because of start-up and pickling costs).
-- hashlib on 4 MB buffers: 4 threads **4.5x** faster (that C code releases the GIL), 4 processes
-  **10x slower** (copying 128 MB to the workers cost more than the work).
-- A surprise we didn't plan: SQLite queried from 8 threads in one process dropped from ~170 to
-  ~14 queries/s, while 8 processes reached ~1,150/s. Fix: the mock API sends all DB reads through
-  one thread. Lesson: **measure; don't assume threads help.**
+- I/O with 100 ms latency per request: sequential **8.2 s**, threads **1.4 s**, asyncio
+  **1.4–1.5 s**. Both ~6x faster, roughly equal: both overlap the waiting.
+- With no latency, every approach took ~1.2–1.5 s. The server's single DB thread is the
+  bottleneck, so client-side concurrency had nothing left to overlap (Amdahl's law).
+- Pure-Python CPU work: 1 thread 9.5 s, 4 threads 9.2 s (**no gain, the GIL**), 4 processes
+  4.0 s (**2.3x**; not 4x because of start-up and pickling costs).
+- hashlib on 4 MB buffers: 4 threads **3.9x** faster (that C code releases the GIL), 4 processes
+  only **1.1x** (copying 128 MB to the workers ate the gain).
+- A surprise we didn't plan, **inside this Docker container**: SQLite queried from 8 threads in
+  one process got ~18x slower than from 1 thread, while processes scaled. The drop shrinks to
+  ~2.4x when each query returns 1 row instead of 501. So it's mostly the GIL being handed back
+  and forth on every row (`sqlite3` releases it per row step): the "convoy effect". Fix: the mock
+  API sends all DB reads through one thread. Lesson: **measure; don't assume threads help.**
 
 ### Why one blocking call freezes the event loop
 The event loop can only switch at an `await`. `requests.get()` or `time.sleep()` inside a
 coroutine never awaits; it just sits on the only thread until it's done. Every other coroutine,
 and every other request on an async server, waits too. Our "asyncio + blocking call" variant used
 `gather` and a semaphore, so it *looks* concurrent, but it ran in **8.1 s, the same as sequential
-(8.3 s)**. Fixes: use an async library (`httpx.AsyncClient`, `asyncio.sleep`), or push blocking
+(8.2 s)**. Fixes: use an async library (`httpx.AsyncClient`, `asyncio.sleep`), or push blocking
 work to a thread with `run_in_executor` / `asyncio.to_thread`. That's exactly what the mock
 API does for SQLite.
 
@@ -332,8 +336,8 @@ blocking inside it.
 > turns cooperatively at each `await`; processes are separate interpreters. In CPython the GIL
 > lets only one thread run Python code at a time, so threads and asyncio help with **waiting**,
 > not computing. In my pipeline's benchmark, fetching from an API with 100 ms latency went from
-> 8.3 seconds sequential to about 1.3 with either threads or asyncio. Pure-Python CPU work got no
-> gain from 4 threads, but 2.4x from 4 processes. And one blocking call inside async code made it
+> 8.2 seconds sequential to about 1.4 with either threads or asyncio. Pure-Python CPU work got no
+> gain from 4 threads, but 2.3x from 4 processes. And one blocking call inside async code made it
 > exactly as slow as sequential. So: asyncio for lots of I/O, processes for CPU, never block the
-> event loop, and measure, because in that same benchmark SQLite actually got slower with more
-> threads."
+> event loop, and measure. In my Docker setup, SQLite reads actually got slower with more
+> threads, because of GIL hand-offs on every row."
