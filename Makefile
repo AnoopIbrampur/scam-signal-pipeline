@@ -87,8 +87,8 @@ dag-check:  ## Parse the DAG inside Airflow and show any import errors
 	$(AIRFLOW) dags list-import-errors
 	$(AIRFLOW) tasks list $(DAG)
 
-dag-test:  ## Run one hour in-process, no scheduler: make dag-test HOUR=2026-12-03T06:00:00+00:00
-	$(AIRFLOW) dags test $(DAG) $(HOUR)
+dag-test:  ## Run one hour in-process, no scheduler: make dag-test HOUR=... (loads the hour BEFORE it)
+	docker compose exec -T -e DAGRUN_DEADLINE_MINUTES=0 airflow airflow dags test $(DAG) $(HOUR)
 
 init-watermark:  ## Hand off from a full reload: start the watermark at core's newest row
 	uv run python -m pipeline.cli init-watermark

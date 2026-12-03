@@ -99,11 +99,15 @@ with DAG(
     dagrun_timeout=timedelta(minutes=50),  # a stuck run fails before the next hour is due
     # Airflow 3 removed SLAs; a DeadlineAlert is the replacement: "tell me if a run hasn't
     # finished N minutes after it was queued". It alerts; it doesn't stop anything.
+    # DAGRUN_DEADLINE_MINUTES=0 turns it off: `airflow dags test` in 3.3.2 crashes at the end
+    # of a run that has a deadline (scheduler runs are fine), so `make dag-test` sets it to 0.
     deadline=DeadlineAlert(
         reference=DeadlineReference.DAGRUN_QUEUED_AT,
         interval=DEADLINE,
         callback=SyncCallback("pipeline.alerts.deadline_missed"),
-    ),
+    )
+    if DEADLINE
+    else None,
     default_args=default_args,
     tags=["crm", "synthetic"],
     doc_md=__doc__,
