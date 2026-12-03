@@ -88,7 +88,7 @@ dag-check:  ## Parse the DAG inside Airflow and show any import errors
 	$(AIRFLOW) dags list-import-errors
 	$(AIRFLOW) tasks list $(DAG)
 
-dag-test:  ## One run in-process (pause first; loads the hour BEFORE HOUR): make dag-test HOUR=...
+dag-test:  ## One run in-process; loads the last full hour before HOUR (after the start date)
 	docker compose exec -T -e DAGRUN_DEADLINE_MINUTES=0 airflow airflow dags test $(DAG) $(HOUR)
 
 init-watermark:  ## Hand off from a full reload: start the watermark at core's newest row
@@ -106,7 +106,7 @@ runs:  ## Recent DAG runs and their data intervals
 rerun-hour:  ## Clear one run so it runs again: make rerun-hour HOUR=2026-12-03T07:00:00+00:00
 	$(AIRFLOW) tasks clear $(DAG) -s $(HOUR) -e $(HOUR) -y
 
-backfill:  ## Re-run a range of hours (pause first): make backfill FROM=... TO=...
+backfill:  ## Re-run a range of hours (DAG must be unpaused): make backfill FROM=... TO=...
 	$(AIRFLOW) backfill create --dag-id $(DAG) --from-date $(FROM) --to-date $(TO) \
 		--reprocess-behavior completed --max-active-runs 1
 

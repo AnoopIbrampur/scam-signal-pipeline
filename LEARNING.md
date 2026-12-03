@@ -850,6 +850,8 @@ Two gotchas I hit:
   02:00` loaded the 01:00 hour. So "rerun 10:00" means *clear* the scheduled 10:00 run
   (`make rerun-hour`), not trigger a new one.
 - Run IDs are named after when they were due: `scheduled__...T07:00` is the run for the 06:00 hour.
+- `airflow dags test` for a date before the DAG's `start_date` creates a run with **zero tasks**
+  and reports success. Another green-but-did-nothing trap.
 
 ### Catchup and backfills
 - **catchup=True:** if Airflow was down, or the start date is in the past, it creates a run for
@@ -857,6 +859,16 @@ Two gotchas I hit:
   order, ~30 s each.
 - **Backfill** (`make backfill FROM=... TO=...`, i.e. `airflow backfill create`) re-runs a range on
   purpose, e.g. after fixing a bug. **Clear** re-runs runs that already exist.
+  Two things I learned by running it: backfill runs sit in `queued` while the DAG is paused, and a
+  backfill has its own `--max-active-runs` (default 10), so my target passes 1. I haven't verified
+  whether Airflow stops a backfill run from overlapping the scheduled hourly run. If they overlap,
+  the worst case is loud, not wrong: the staging ownership check fails the older run's `merge`,
+  and the watermark can't move backwards (GREATEST).
+- **A backfill of an hour behind the watermark** must fetch its own hour. My first version computed
+  the window as "watermark → end of hour", which for an old hour is empty: the run loaded nothing
+  and went green, the exact silent failure this project is about (the reviewer caught it; there's
+  now a test). The window now starts at `min(watermark, hour start) - lookback`. The watermark
+  window is for catching up *forward*; a backfill of the past fetches its own hour.
 - Because each hour's raw partition is replaced (not appended) and the load is a MERGE, running any
   hour again gives the same tables. I checked: core has 1,364,307 rows and 1,364,307 distinct ids.
 
@@ -900,7 +912,9 @@ there's a `dagrun_timeout` (50 min) so a stuck run fails before the next hour is
 ### Alerts
 - **on_failure_callback** runs when a task has failed for good: log line, a Pushgateway metric
   (`crm_task_last_failure_timestamp_seconds`), mark the `ops.load_runs` row failed, and Slack if
-  `SLACK_WEBHOOK_URL` is set.
+  `SLACK_WEBHOOK_URL` is set. If the failing task is `build_star_schema` or
+  `data_quality_checks`, the row says `post_load_failed` instead: the rows were merged and the
+  watermark moved, so plain "failed" would mislead whoever reads the run log.
 - The callback is the one place that **swallows exceptions on purpose**. The incident I'm
   reproducing was caused by swallowed errors, so that sounds backwards. The difference: here the
   real failure has already been raised and recorded; if Pushgateway is down we lose a
