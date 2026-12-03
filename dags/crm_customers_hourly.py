@@ -123,6 +123,7 @@ with DAG(
     def extract() -> dict:
         run_id, hour = _run_id(), _hour()
         conn = wh.connect()
+        wh.apply_schema(conn)  # idempotent (CREATE ... IF NOT EXISTS): new tables appear on deploy
         wh.start_run(
             conn, run_id, "airflow", logical_hour=hour, watermark_before=wh.get_watermark(conn)
         )

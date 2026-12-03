@@ -8,10 +8,15 @@ Why JSON: logs become queryable ("all lines for run X", "every quarantine over 1
 log store (Loki, CloudWatch, Datadog) without regexes. Why the run id: it's the key that joins
 a log line to the ops.load_runs row, the S3 manifest and the Airflow task.
 
-How it gets onto every line: `run_context()` stores the id in a context variable, and the
-loggers from `get_logger()` add it (plus any keyword fields) as `extra`. In Airflow, task logs
-are already JSON (Airflow 3 uses structlog) and include these extras; on the command line,
-`configure()` installs a small JSON formatter so the output looks the same.
+How it gets onto every line:
+- Command line: `run_context()` stores the id in a context variable; loggers from
+  `get_logger()` add it (plus keyword fields) as `extra`, and `configure()` installs a small
+  JSON formatter that prints them.
+- Airflow: task logs are already JSON (Airflow 3 runs stdlib logging through structlog), but
+  that bridge DROPS `extra` fields; I checked a real task log. It does run structlog's
+  `merge_contextvars` on every record, so the same values are also bound as structlog context
+  variables. Result: the run id is on every line the task writes, Airflow's own lines included.
+  structlog comes with Airflow; outside Airflow it may be absent, and this falls back cleanly.
 """
 
 from __future__ import annotations
@@ -20,12 +25,22 @@ import contextvars
 import json
 import logging
 from collections.abc import Iterator, MutableMapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import UTC, datetime
 from typing import Any
 
 _run_id: contextvars.ContextVar[str | None] = contextvars.ContextVar("load_run_id", default=None)
 _hour: contextvars.ContextVar[str | None] = contextvars.ContextVar("logical_hour", default=None)
+
+try:  # present inside Airflow (it's how Airflow writes task logs); optional elsewhere
+    import structlog.contextvars as _sl
+except ImportError:  # pragma: no cover - depends on the environment
+    _sl = None
+
+
+def _bound(fields: dict[str, Any]) -> AbstractContextManager:
+    return _sl.bound_contextvars(**fields) if _sl and fields else nullcontext()
+
 
 # Attributes every LogRecord has; anything else on a record came from `extra`.
 _STANDARD = set(vars(logging.LogRecord("", 0, "", 0, "", None, None))) | {"message", "asctime"}
@@ -37,7 +52,8 @@ def run_context(load_run_id: str, logical_hour: datetime) -> Iterator[None]:
     a = _run_id.set(load_run_id)
     b = _hour.set(logical_hour.isoformat())
     try:
-        yield
+        with _bound({"load_run_id": load_run_id, "logical_hour": logical_hour.isoformat()}):
+            yield
     finally:
         _run_id.reset(a)
         _hour.reset(b)
@@ -47,6 +63,8 @@ def set_run_context(load_run_id: str, logical_hour: datetime) -> None:
     """For a whole process (one Airflow task = one process): set and never reset."""
     _run_id.set(load_run_id)
     _hour.set(logical_hour.isoformat())
+    if _sl:
+        _sl.bind_contextvars(load_run_id=load_run_id, logical_hour=logical_hour.isoformat())
 
 
 class RunLogger(logging.LoggerAdapter):
@@ -61,6 +79,18 @@ class RunLogger(logging.LoggerAdapter):
             extra.setdefault("load_run_id", _run_id.get())
             extra.setdefault("logical_hour", _hour.get())
         return msg, {**std, "extra": extra}
+
+    def log(self, level: int, msg: Any, *args: Any, **kwargs: Any) -> None:
+        if not self.isEnabledFor(level):
+            return
+        msg, kwargs = self.process(msg, kwargs)
+        kwargs.setdefault("stacklevel", 2)  # report the caller's file:line, not this file's
+        # also hand the fields to structlog (Airflow), which ignores `extra`
+        fields = {
+            k: v for k, v in kwargs["extra"].items() if k not in ("load_run_id", "logical_hour")
+        }
+        with _bound(fields):
+            self.logger.log(level, msg, *args, **kwargs)
 
 
 def get_logger(name: str) -> RunLogger:

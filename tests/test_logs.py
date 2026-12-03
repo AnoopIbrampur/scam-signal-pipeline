@@ -12,7 +12,9 @@ def test_json_line_carries_run_id_and_fields():
 
     class Capture(logging.Handler):
         def emit(self, record):
-            record_holder.append(logs.JsonFormatter().format(record))
+            line = json.loads(logs.JsonFormatter().format(record))
+            line["filename"] = record.filename
+            record_holder.append(json.dumps(line))
 
     base = logging.getLogger("pipeline.test_logs")
     base.addHandler(Capture())
@@ -28,4 +30,5 @@ def test_json_line_carries_run_id_and_fields():
     assert inside["load_run_id"] == "20250715T1000Z-abc"
     assert inside["logical_hour"] == "2025-07-15T10:00:00+00:00"
     assert inside["level"] == "info" and inside["logger"] == "pipeline.test_logs"
+    assert inside["filename"] == "test_logs.py"  # the caller, not pipeline/logs.py
     assert "load_run_id" not in outside  # context ends with the block
