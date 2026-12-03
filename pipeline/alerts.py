@@ -17,7 +17,6 @@ failure has ALREADY been raised and recorded. We only lose a notification, never
 
 from __future__ import annotations
 
-import logging
 import os
 import time
 from typing import Any
@@ -25,9 +24,10 @@ from typing import Any
 import httpx
 from prometheus_client import CollectorRegistry, Gauge, push_to_gateway
 
+from pipeline.logs import get_logger
 from pipeline.timeutil import parse_utc
 
-log = logging.getLogger(__name__)
+log = get_logger(__name__)
 JOB = "crm_pipeline"
 
 

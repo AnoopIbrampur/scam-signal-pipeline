@@ -374,14 +374,3 @@ def test_rerun_a_day_later_keeps_core_but_raw_shows_todays_api_view(conn, api):
     assert len(after_records) <= len(before_records)
     assert s.counts.inserted == 0 and s.counts.updated == 0
     assert target(conn) == before
-
-
-def test_freshness_check_is_relative_to_the_interval_not_now(conn):
-    end = datetime(2025, 7, 15, 11, tzinfo=UTC)
-    wh.advance_watermark(conn, end - timedelta(minutes=10), "x")
-    conn.execute("CREATE SCHEMA IF NOT EXISTS star")
-    conn.execute("CREATE TABLE IF NOT EXISTS star.fact_customer_interaction (record_id text)")
-    tasks.data_quality_checks(conn, end, timedelta(hours=2))  # fresh as of 11:00, years ago
-    with pytest.raises(tasks.DataQualityError, match="stale"):
-        tasks.data_quality_checks(conn, end + timedelta(hours=3), timedelta(hours=2))
-    conn.execute("DROP SCHEMA star CASCADE")

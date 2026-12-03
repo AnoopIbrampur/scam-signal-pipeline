@@ -78,3 +78,17 @@ CREATE TABLE IF NOT EXISTS ops.load_runs (
     finished_at       TIMESTAMPTZ,
     error             TEXT
 );
+
+-- One row per check per run (Phase 7). Re-running a run's checks replaces its rows.
+CREATE TABLE IF NOT EXISTS ops.dq_results (
+    run_id        TEXT        NOT NULL,
+    logical_hour  TIMESTAMPTZ,
+    check_name    TEXT        NOT NULL,
+    severity      TEXT        NOT NULL CHECK (severity IN ('error', 'warn')),
+    passed        BOOLEAN     NOT NULL,
+    observed      DOUBLE PRECISION,
+    threshold     TEXT,
+    detail        TEXT,
+    checked_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (run_id, check_name)
+);

@@ -15,7 +15,6 @@ with no data.
 from __future__ import annotations
 
 import asyncio
-import logging
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -31,7 +30,9 @@ from tenacity import (
     wait_random,
 )
 
-log = logging.getLogger(__name__)
+from pipeline.logs import get_logger
+
+log = get_logger(__name__)
 
 
 class TransientAPIError(Exception):

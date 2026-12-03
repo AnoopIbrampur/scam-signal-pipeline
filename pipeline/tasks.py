@@ -19,13 +19,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
-import logging
 import os
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 
 import psycopg
 
+from pipeline import quality
 from pipeline import warehouse as wh
 from pipeline.contract import check_quarantine_rate, validate_records
 from pipeline.extract import CrmClient
@@ -38,10 +37,11 @@ from pipeline.land import (
     summarise,
     write_parts,
 )
+from pipeline.logs import get_logger
 from pipeline.storage import ObjectStore
 from pipeline.timeutil import floor_hour, parse_utc
 
-log = logging.getLogger(__name__)
+log = get_logger(__name__)
 QUARANTINE = "quarantine/crm/customers"
 
 
@@ -114,6 +114,14 @@ def extract(
         start, end = extraction_window(wh.get_watermark(conn), hour, lookback)
     result = asyncio.run(client.fetch_range(start, end, window=timedelta(hours=1)))
     files = write_parts(store, hour, result.records, f"{run_id}-{attempt}")
+    log.info(
+        "extracted",
+        records=len(result.records),
+        window_start=start.isoformat(),
+        window_end=end.isoformat(),
+        requests=result.stats.requests,
+        retries=result.stats.retries,
+    )
     return {
         "run_id": run_id,
         "logical_hour": hour.isoformat(),
@@ -170,11 +178,12 @@ def validate(store: ObjectStore, hour: datetime, run_id: str, max_quarantine_rat
     )
     if rejected:
         log.warning(
-            "%d/%d records quarantined; first reason: %s",
-            len(rejected),
-            len(records),
-            rejected[0]["reason"],
+            "records quarantined",
+            quarantined=len(rejected),
+            total=len(records),
+            first_reason=rejected[0]["reason"],
         )
+    log.info("validated", total=len(records), valid=len(valid), quarantined=len(rejected))
     check_quarantine_rate(len(records), len(rejected), max_quarantine_rate)
     return {"total": len(records), "valid": len(valid), "quarantined": len(rejected)}
 
@@ -215,6 +224,13 @@ def merge(conn: psycopg.Connection, run_id: str, expected_rows: int) -> dict:
             "SELECT MAX(updated_at) FROM staging.customer_interactions"
         ).fetchone()[0]
         counts = wh.merge(conn)
+    log.info(
+        "merged",
+        inserted=counts.inserted,
+        updated=counts.updated,
+        unchanged=counts.unchanged,
+        batch_duplicates=counts.batch_duplicates,
+    )
     return {
         "staged": counts.staged,
         "batch_duplicates": counts.batch_duplicates,
@@ -235,6 +251,7 @@ def advance_watermark(conn: psycopg.Connection, run_id: str, max_updated_at: str
     after = before
     if max_updated_at is not None:
         after = wh.advance_watermark(conn, parse_utc(max_updated_at), run_id)
+    log.info("watermark", before=str(before), after=str(after))
     return {
         "watermark_before": before.isoformat() if before else None,
         "watermark_after": after.isoformat() if after else None,
@@ -245,37 +262,20 @@ def advance_watermark(conn: psycopg.Connection, run_id: str, max_updated_at: str
 
 
 def data_quality_checks(
-    conn: psycopg.Connection, interval_end: datetime, max_staleness: timedelta
-) -> dict:
-    """Basic checks after each run (Phase 7 adds more, and Prometheus alerting).
+    conn: psycopg.Connection,
+    run_id: str,
+    interval_start: datetime,
+    interval_end: datetime,
+    max_staleness: timedelta,
+) -> list[quality.CheckResult]:
+    """Run the checks (pipeline/quality.py) for this run's hour. Returns all results; the
+    caller pushes them as metrics, then `quality.enforce` fails the task on any error.
 
     Freshness is judged against the run's data_interval_end, not "now": a backfill of last
-    Tuesday asks "was the data fresh as of last Tuesday?", which is the only question a
-    re-run of last Tuesday can answer.
+    Tuesday asks "was the data fresh as of last Tuesday?", the only question a re-run of last
+    Tuesday can answer.
     """
-    watermark = wh.get_watermark(conn)
-    star_rows, core_rows = conn.execute(
-        "SELECT (SELECT COUNT(*) FROM star.fact_customer_interaction), "
-        "(SELECT COUNT(*) FROM core.customer_interactions)"
-    ).fetchone()
-    problems = []
-    if watermark is None or interval_end - watermark > max_staleness:
-        problems.append(
-            f"stale: watermark {watermark} is more than {max_staleness} behind {interval_end}"
-        )
-    if star_rows != core_rows:
-        problems.append(f"star fact has {star_rows} rows, core has {core_rows}")
-    result = {
-        "watermark": watermark.isoformat() if watermark else None,
-        "interval_end": interval_end.astimezone(UTC).isoformat(),
-        "core_rows": core_rows,
-        "fact_rows": star_rows,
-        "problems": problems,
-    }
-    if problems:
-        raise DataQualityError("; ".join(problems) + " | " + json.dumps(result))
-    return result
+    return quality.run_checks(conn, run_id, interval_start, interval_end, max_staleness)
 
 
-class DataQualityError(RuntimeError):
-    """A post-load check failed: the data is there but can't be trusted (or isn't fresh)."""
+DataQualityError = quality.DataQualityError

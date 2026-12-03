@@ -12,7 +12,6 @@ can be re-done later from S3 alone (reprocess=True), without asking the API agai
 from __future__ import annotations
 
 import asyncio
-import logging
 import os
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
@@ -24,11 +23,12 @@ from pipeline import warehouse as wh
 from pipeline.contract import check_quarantine_rate, validate_records
 from pipeline.extract import CrmClient
 from pipeline.land import new_run_id
+from pipeline.logs import get_logger
 from pipeline.storage import ObjectStore
 from pipeline.tasks import QUARANTINE  # noqa: F401  (re-exported for callers and tests)
 from pipeline.timeutil import floor_hour, parse_utc
 
-log = logging.getLogger(__name__)
+log = get_logger(__name__)
 
 
 @dataclass(frozen=True)

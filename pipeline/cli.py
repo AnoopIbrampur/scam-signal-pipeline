@@ -21,6 +21,7 @@ import os
 import time
 from datetime import datetime, timedelta
 
+from pipeline import logs
 from pipeline import warehouse as wh
 from pipeline.incremental import full_reload, run_hour
 from pipeline.land import land_batch, read_manifest
@@ -74,7 +75,7 @@ def print_state(conn: wh.psycopg.Connection) -> None:
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
+    logs.configure(logging.WARNING)
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
     el = sub.add_parser("extract-land", help="extract hour(s) from the API and land them raw")
