@@ -1,0 +1,9 @@
+{
+  "identities": [
+    {
+      "name": "pipeline",
+      "credentials": [{ "accessKey": "localdev", "secretKey": "localdev-secret" }],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    }
+  ]
+}

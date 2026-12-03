@@ -1,0 +1,2 @@
+# Extra packages the pipeline needs inside Airflow. Filled in as phases need them
+# (httpx, tenacity, boto3, psycopg, pydantic, prometheus-client).

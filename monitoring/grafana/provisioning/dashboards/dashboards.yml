@@ -1,0 +1,7 @@
+apiVersion: 1
+providers:
+  - name: crm-pipeline
+    folder: CRM Pipeline
+    type: file
+    options:
+      path: /var/lib/grafana/dashboards

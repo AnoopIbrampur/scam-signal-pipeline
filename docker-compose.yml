@@ -1,0 +1,123 @@
+# Local, free stand-ins for the real stack. Everything here is synthetic data.
+#   mock-crm     -> the CRM REST API
+#   s3           -> AWS S3 (SeaweedFS; raw landing zone)
+#   postgres     -> Airflow metadata DB + the "warehouse" (Snowflake stand-in)
+#   airflow      -> orchestration (LocalExecutor, single container)
+#   prometheus / pushgateway / grafana -> monitoring
+name: crm-pipeline
+
+x-airflow-env: &airflow-env
+  AIRFLOW__CORE__EXECUTOR: LocalExecutor
+  AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
+  AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+  AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+  # Local dev only: every visitor is an admin, no login screen.
+  AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "true"
+  PYTHONPATH: /opt/airflow
+  # Connection details the pipeline code reads (same names would point at real AWS/Snowflake).
+  CRM_API_URL: http://mock-crm:8000
+  S3_ENDPOINT_URL: http://s3:8333
+  AWS_ACCESS_KEY_ID: localdev
+  AWS_SECRET_ACCESS_KEY: localdev-secret
+  AWS_DEFAULT_REGION: us-east-1
+  WAREHOUSE_DSN: postgresql://warehouse:warehouse@postgres:5432/warehouse
+  PUSHGATEWAY_URL: http://pushgateway:9091
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports: ["5434:5432"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/postgres-init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d warehouse"]
+      interval: 5s
+      retries: 20
+
+  s3:
+    # S3-compatible object store (SeaweedFS). Stands in for AWS S3; boto3 talks to it unchanged.
+    # (MinIO was the plan, but its community images are no longer published.)
+    image: chrislusf/seaweedfs:4.56
+    command: server -dir=/data -s3 -s3.config=/etc/seaweedfs/s3.json -ip.bind=0.0.0.0
+    ports: ["8333:8333", "8888:8888"]   # 8333 = S3 API, 8888 = filer UI (browse buckets)
+    volumes:
+      - s3data:/data
+      - ./docker/seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8333/healthz"]
+      interval: 5s
+      retries: 30
+
+  mock-crm:
+    build: { context: ., dockerfile: docker/mock_crm.Dockerfile }
+    ports: ["8000:8000"]
+    volumes: ["./mock_crm:/app/mock_crm"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 5s
+      retries: 20
+
+  airflow:
+    build: { context: ., dockerfile: docker/airflow.Dockerfile }
+    image: crm-pipeline-airflow:local
+    # `standalone` runs api-server, scheduler, dag-processor and triggerer in one container,
+    # and migrates the metadata DB on start. Lightest setup that still uses a real executor.
+    command: standalone
+    environment: *airflow-env
+    ports: ["8080:8080"]
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./pipeline:/opt/airflow/pipeline
+      - ./sql:/opt/airflow/sql
+    depends_on:
+      postgres: { condition: service_healthy }
+      s3: { condition: service_healthy }
+      mock-crm: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 10s
+      start_period: 60s
+      retries: 30
+
+  pushgateway:
+    image: prom/pushgateway:v1.11.1
+    ports: ["9091:9091"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9091/-/healthy"]
+      interval: 5s
+      retries: 20
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    ports: ["9090:9090"]
+    volumes:
+      - ./monitoring/prometheus:/etc/prometheus:ro
+    depends_on: [pushgateway]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9090/-/ready"]
+      interval: 5s
+      retries: 20
+
+  grafana:
+    image: grafana/grafana:12.1.1
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+    ports: ["3000:3000"]
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on: [prometheus]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000/api/health"]
+      interval: 5s
+      retries: 20
+
+volumes:
+  pgdata:
+  s3data:

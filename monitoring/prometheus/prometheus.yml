@@ -1,0 +1,14 @@
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+  # Batch jobs (Airflow tasks) live for seconds, too short to be scraped.
+  # They PUSH metrics to the Pushgateway; Prometheus scrapes the gateway.
+  - job_name: pushgateway
+    honor_labels: true
+    static_configs:
+      - targets: ["pushgateway:9091"]
+  # Phase 7 adds a scrape job for the mock CRM's own /metrics endpoint.
