@@ -1,12 +1,12 @@
-"""One incremental run, step by step. The Airflow DAG (Phase 6) calls these same steps.
+"""One incremental run for a logical hour, plus the full-reload comparison path.
 
-    extract_to_raw      watermark - lookback .. end of the logical hour  ->  S3 raw partition
-    validate_partition  read the partition back, apply the contract, quarantine rejects
-    load_and_merge      staging table -> MERGE into core, in ONE transaction
-    advance_watermark   only after the MERGE has committed
+`run_hour` calls the task functions in pipeline/tasks.py in order, exactly as the Airflow
+DAG does (one task each), so the CLI, the tests and Airflow share one implementation:
+
+    extract -> land_raw -> validate -> load_staging -> merge -> advance_watermark
 
 The raw partition, not the API response, is what gets validated and loaded. So any hour
-can be re-done later from S3 alone (`reprocess_hour`), without asking the API again.
+can be re-done later from S3 alone (reprocess=True), without asking the API again.
 """
 
 from __future__ import annotations
@@ -19,22 +19,22 @@ from datetime import datetime, timedelta
 
 import psycopg
 
+from pipeline import tasks
 from pipeline import warehouse as wh
 from pipeline.contract import check_quarantine_rate, validate_records
 from pipeline.extract import CrmClient
-from pipeline.land import NoBatchError, land_batch, new_run_id, read_batch, read_manifest
+from pipeline.land import new_run_id
 from pipeline.storage import ObjectStore
-from pipeline.timeutil import floor_hour
+from pipeline.tasks import QUARANTINE  # noqa: F401  (re-exported for callers and tests)
+from pipeline.timeutil import floor_hour, parse_utc
 
 log = logging.getLogger(__name__)
-QUARANTINE = "quarantine/crm/customers"
 
 
 @dataclass(frozen=True)
 class RunConfig:
     lookback: timedelta = timedelta(minutes=15)  # re-read this much before the watermark
     max_quarantine_rate: float = 0.05  # fail the run if more than 5% of rows break the contract
-    extract_window: timedelta = timedelta(hours=1)  # unit of concurrency when catching up
 
     @classmethod
     def from_env(cls) -> RunConfig:
@@ -48,94 +48,7 @@ class RunConfig:
 def extraction_window(
     watermark: datetime | None, hour: datetime, cfg: RunConfig
 ) -> tuple[datetime, datetime]:
-    """[start, end) to ask the API for.
-
-    start = watermark - lookback   (first ever run: the start of its own hour - lookback)
-    end   = end of the logical hour
-
-    Starting from the watermark, not from `hour`, means a run after an outage automatically
-    catches up everything it missed. The lookback re-reads a few minutes we already have,
-    to pick up records that were written late with an earlier updated_at.
-    """
-    end = floor_hour(hour) + timedelta(hours=1)
-    start = (watermark or floor_hour(hour)) - cfg.lookback
-    return min(start, end), end
-
-
-def extract_to_raw(
-    store: ObjectStore,
-    client: CrmClient,
-    hour: datetime,
-    watermark: datetime | None,
-    run_id: str,
-    cfg: RunConfig,
-) -> dict:
-    """Fetch this hour's window from the API and commit it as the hour's raw partition.
-
-    If the hour already has a committed batch (a re-run: Airflow "clear task", a retry),
-    re-fetch the SAME window it recorded. Recomputing it from today's watermark would give a
-    shorter or empty window, and landing that would replace the hour's real data.
-    """
-    try:
-        previous = read_manifest(store, hour)
-        start = datetime.fromisoformat(previous["window_start"])
-        end = datetime.fromisoformat(previous["window_end"])
-    except NoBatchError:
-        start, end = extraction_window(watermark, hour, cfg)
-    result = asyncio.run(client.fetch_range(start, end, window=cfg.extract_window))
-    stats = {
-        "requests": result.stats.requests,
-        "pages": result.stats.pages,
-        "retries": result.stats.retries,
-        "status_counts": {str(k): v for k, v in result.stats.status_counts.items()},
-    }
-    return land_batch(
-        store,
-        hour,
-        result.records,
-        window_start=start,
-        window_end=end,
-        run_id=run_id,
-        extract_stats=stats,
-    )
-
-
-def validate_partition(
-    store: ObjectStore, hour: datetime, run_id: str, cfg: RunConfig
-) -> tuple[list[dict], list[dict], int]:
-    """Validate the hour's committed raw batch. Returns (valid rows, rejected, total).
-
-    Rejects always go to the quarantine partition for this hour (an empty one if none were
-    rejected, so a successful re-run clears stale rejects). Then the rate check may fail
-    the run, with the evidence already saved.
-    """
-    _, records = read_batch(store, hour)
-    valid, rejected = validate_records(records)
-    land_batch(
-        store,
-        hour,
-        rejected,
-        window_start=hour,
-        window_end=hour + timedelta(hours=1),
-        run_id=run_id,
-        source=QUARANTINE,
-    )
-    if rejected:
-        log.warning(
-            "%d/%d records quarantined; first reason: %s",
-            len(rejected),
-            len(records),
-            rejected[0]["reason"],
-        )
-    check_quarantine_rate(len(records), len(rejected), cfg.max_quarantine_rate)
-    return valid, rejected, len(records)
-
-
-def load_and_merge(conn: psycopg.Connection, valid: list[dict], run_id: str) -> wh.MergeCounts:
-    """Staging + MERGE as one transaction: either both happen or neither does."""
-    with conn.transaction():
-        wh.load_staging(conn, valid, run_id)
-        return wh.merge(conn)
+    return tasks.extraction_window(watermark, hour, cfg.lookback)
 
 
 @dataclass
@@ -161,11 +74,12 @@ def run_hour(
     client: CrmClient | None = None,
     cfg: RunConfig | None = None,
     reprocess: bool = False,
+    run_id: str | None = None,
 ) -> RunSummary:
     """One full run for a logical hour. reprocess=True skips extraction and reuses S3."""
     cfg = cfg or RunConfig.from_env()
     hour = floor_hour(hour)
-    run_id = new_run_id(hour)
+    run_id = run_id or new_run_id(hour)
     mode = "reprocess" if reprocess else "incremental"
     wm_before = wh.get_watermark(conn)
     wh.start_run(conn, run_id, mode, logical_hour=hour, watermark_before=wm_before)
@@ -174,19 +88,13 @@ def run_hour(
         if not reprocess:
             if client is None:
                 raise ValueError("an incremental run needs a CRM client")
-            manifest = extract_to_raw(store, client, hour, wm_before, run_id, cfg)
-            window = (
-                datetime.fromisoformat(manifest["window_start"]),
-                datetime.fromisoformat(manifest["window_end"]),
-            )
-        valid, rejected, total = validate_partition(store, hour, run_id, cfg)
-        counts = load_and_merge(conn, valid, run_id)  # committed when this returns
-
-        # Advance to the newest updated_at actually LOADED, never to the window end.
-        # An empty batch (outage, silent failure) therefore leaves the watermark alone.
-        wm_after = wm_before
-        if valid:
-            wm_after = wh.advance_watermark(conn, max(r["updated_at"] for r in valid), run_id)
+            pending = tasks.extract(store, client, conn, hour, run_id, "1", cfg.lookback)
+            manifest = tasks.land_raw(store, pending)
+            window = (parse_utc(manifest["window_start"]), parse_utc(manifest["window_end"]))
+        checked = tasks.validate(store, hour, run_id, cfg.max_quarantine_rate)
+        tasks.load_staging(store, conn, hour, run_id)
+        merged = tasks.merge(conn, run_id, checked["valid"])  # committed when this returns
+        wm = tasks.advance_watermark(conn, run_id, merged["max_updated_at"])
     except Exception as exc:
         wh.finish_run(
             conn,
@@ -198,8 +106,21 @@ def run_hour(
         )
         raise
 
+    counts = wh.MergeCounts(
+        **{k: merged[k] for k in ("staged", "batch_duplicates", "inserted", "updated", "unchanged")}
+    )
+    wm_after = parse_utc(wm["watermark_after"]) if wm["watermark_after"] else None
     summary = RunSummary(
-        run_id, hour, mode, *window, total, len(valid), len(rejected), counts, wm_before, wm_after
+        run_id,
+        hour,
+        mode,
+        *window,
+        checked["total"],
+        checked["valid"],
+        checked["quarantined"],
+        counts,
+        wm_before,
+        wm_after,
     )
     wh.finish_run(
         conn,
@@ -207,9 +128,9 @@ def run_hour(
         "success",
         window_start=window[0],
         window_end=window[1],
-        rows_extracted=total,
-        rows_valid=len(valid),
-        rows_quarantined=len(rejected),
+        rows_extracted=checked["total"],
+        rows_valid=checked["valid"],
+        rows_quarantined=checked["quarantined"],
         rows_inserted=counts.inserted,
         rows_updated=counts.updated,
         rows_unchanged=counts.unchanged,

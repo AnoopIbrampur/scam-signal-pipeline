@@ -22,10 +22,10 @@ import time
 from datetime import datetime, timedelta
 
 from pipeline import warehouse as wh
-from pipeline.extract import CrmClient
 from pipeline.incremental import full_reload, run_hour
 from pipeline.land import land_batch, read_manifest
 from pipeline.storage import S3Store
+from pipeline.tasks import crm_client
 from pipeline.timeutil import floor_hour, parse_utc
 
 
@@ -38,7 +38,7 @@ def raw_store() -> S3Store:
 def extract_and_land(hour: datetime, store: S3Store) -> dict:
     """One hour, end to end: fetch [hour, hour+1h) from the API, land it, return the manifest."""
     start, end = hour, hour + timedelta(hours=1)
-    client = CrmClient(os.getenv("CRM_API_URL", "http://localhost:8000"))
+    client = crm_client()
     result = asyncio.run(client.fetch_range(start, end, window=timedelta(minutes=15)))
     stats = {
         "requests": result.stats.requests,
@@ -49,10 +49,6 @@ def extract_and_land(hour: datetime, store: S3Store) -> dict:
     return land_batch(
         store, hour, result.records, window_start=start, window_end=end, extract_stats=stats
     )
-
-
-def crm_client() -> CrmClient:
-    return CrmClient(os.getenv("CRM_API_URL", "http://localhost:8000"))
 
 
 def print_state(conn: wh.psycopg.Connection) -> None:

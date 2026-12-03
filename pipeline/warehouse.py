@@ -142,12 +142,16 @@ def advance_watermark(
 
 
 def start_run(conn: psycopg.Connection, run_id: str, mode: str, **fields: object) -> None:
+    """Record a run as running. An upsert: an Airflow retry re-starts the SAME run_id."""
     cols = ["run_id", "source", "mode", "status", *fields]
     vals = [run_id, SOURCE, mode, "running", *fields.values()]
+    updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in ["mode", *fields])
     with conn.transaction():
         conn.execute(
             f"INSERT INTO ops.load_runs ({', '.join(cols)}) "
-            f"VALUES ({', '.join(['%s'] * len(cols))})",
+            f"VALUES ({', '.join(['%s'] * len(cols))}) "
+            f"ON CONFLICT (run_id) DO UPDATE SET status = 'running', error = NULL, "
+            f"finished_at = NULL, started_at = now(), {updates}",
             vals,
         )
 

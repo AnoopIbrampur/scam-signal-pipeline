@@ -12,6 +12,7 @@ import pytest
 
 from mock_crm.app import create_app
 from mock_crm.generate import generate
+from pipeline import tasks
 from pipeline import warehouse as wh
 from pipeline.contract import ContractViolation
 from pipeline.extract import CrmClient
@@ -43,7 +44,7 @@ pytestmark = pytest.mark.skipif(not pg_available(), reason="Postgres not running
 @pytest.fixture
 def conn():
     c = wh.connect(TEST_DSN)
-    for schema in ("staging", "core", "ops"):
+    for schema in ("staging", "core", "ops", "star", "star_next"):
         c.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
     wh.apply_schema(c)
     yield c
@@ -289,3 +290,83 @@ def test_without_lookback_late_arrivals_are_lost_forever(conn, api, db):
             )
         }
     assert lost <= late  # every lost record is a late arrival, nothing else
+
+
+# ------------------------------------------------------------------ task-sized steps (Phase 6)
+
+
+def test_merge_refuses_another_runs_staging(conn, api):
+    """Clearing only `merge` on an older run must not merge a newer run's staging rows."""
+    store = MemoryStore()
+    at(api, DAY_START + timedelta(hours=3))
+    for h, rid in ((0, "run-a"), (1, "run-b")):
+        hour = DAY_START + timedelta(hours=h)
+        pending = tasks.extract(store, client(api), conn, hour, rid, "1", timedelta(minutes=15))
+        tasks.land_raw(store, pending)
+        checked = tasks.validate(store, hour, rid, 0.05)
+        tasks.load_staging(store, conn, hour, rid)
+    with pytest.raises(tasks.StagingOwnershipError, match="Clear from load_staging"):
+        tasks.merge(conn, "run-a", checked["valid"])
+    assert target(conn) == []  # nothing merged
+    assert tasks.merge(conn, "run-b", checked["valid"])["inserted"] == checked["valid"]
+
+
+def test_extract_retry_leaves_only_the_committed_attempts_files(conn, api):
+    store = MemoryStore()
+    at(api, DAY_START + timedelta(hours=2))
+    lookback = timedelta(minutes=15)
+    tasks.extract(store, client(api), conn, DAY_START, "r", "1", lookback)  # then "crashed"
+    pending = tasks.extract(store, client(api), conn, DAY_START, "r", "2", lookback)
+    manifest = tasks.land_raw(store, pending)
+    parts = [k for k in store.list("crm/") if k.endswith(".jsonl.gz")]
+    assert parts and all("-r-2-" in k for k in parts)  # attempt 1's orphans were cleaned up
+    assert manifest["record_count"] == len(read_batch(store, DAY_START)[1])
+
+
+def test_start_run_is_an_upsert_for_retries(conn):
+    wh.start_run(conn, "same", "airflow")
+    wh.finish_run(conn, "same", "failed", error="boom")
+    wh.start_run(conn, "same", "airflow")  # Airflow retry: same run id
+    assert conn.execute(
+        "SELECT status, error, finished_at FROM ops.load_runs WHERE run_id='same'"
+    ).fetchone() == ("running", None, None)
+
+
+def test_load_run_id_is_stable_per_dag_run():
+    hour = datetime(2025, 7, 15, 10, 30, tzinfo=UTC)
+    a = tasks.load_run_id(hour, "scheduled__2025-07-15T10:00:00+00:00")
+    assert a == tasks.load_run_id(hour, "scheduled__2025-07-15T10:00:00+00:00")
+    assert a.startswith("20250715T1000Z-")
+    assert a != tasks.load_run_id(hour, "manual__2025-07-15T11:02:00+00:00")
+
+
+def test_rerun_a_day_later_keeps_core_but_raw_shows_todays_api_view(conn, api):
+    """Re-extracting an hour asks the API what it holds NOW for that window. Records that got
+    a newer version since then no longer show their old version, so the raw partition can
+    shrink. Core is unaffected: MERGE never lets an older version replace a newer one."""
+    store = MemoryStore()
+    at(api, DAY_START + timedelta(hours=3))
+    for h in range(3):
+        run_hour(DAY_START + timedelta(hours=h), store=store, conn=conn, client=client(api))
+    hour1 = DAY_START + timedelta(hours=1)
+    _, before_records = read_batch(store, hour1)
+    before = target(conn)
+
+    at(api, DAY_START + timedelta(hours=27))  # a day later: more records have newer versions
+    s = run_hour(hour1, store=store, conn=conn, client=client(api))
+
+    _, after_records = read_batch(store, hour1)
+    assert len(after_records) <= len(before_records)
+    assert s.counts.inserted == 0 and s.counts.updated == 0
+    assert target(conn) == before
+
+
+def test_freshness_check_is_relative_to_the_interval_not_now(conn):
+    end = datetime(2025, 7, 15, 11, tzinfo=UTC)
+    wh.advance_watermark(conn, end - timedelta(minutes=10), "x")
+    conn.execute("CREATE SCHEMA IF NOT EXISTS star")
+    conn.execute("CREATE TABLE IF NOT EXISTS star.fact_customer_interaction (record_id text)")
+    tasks.data_quality_checks(conn, end, timedelta(hours=2))  # fresh as of 11:00, years ago
+    with pytest.raises(tasks.DataQualityError, match="stale"):
+        tasks.data_quality_checks(conn, end + timedelta(hours=3), timedelta(hours=2))
+    conn.execute("DROP SCHEMA star CASCADE")

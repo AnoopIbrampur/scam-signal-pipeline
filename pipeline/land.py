@@ -64,7 +64,16 @@ def detect_schema_version(record: dict) -> int:
     return 0
 
 
-def _summarise(records: list[dict]) -> dict:
+SUMMARY_KEYS = (
+    "record_count",
+    "min_updated_at",
+    "max_updated_at",
+    "unparseable_updated_at",
+    "schema_versions",
+)
+
+
+def summarise(records: list[dict]) -> dict:
     # Quarantine entries wrap the original: {"reason": ..., "record": {...}}. Describe the
     # original records, so a quarantine manifest shows e.g. "schema_versions": {"2": 1200}.
     records = [r["record"] if set(r) == {"reason", "record"} else r for r in records]
@@ -89,6 +98,68 @@ def _encode(records: list[dict]) -> bytes:
     return gzip.compress(lines.encode(), mtime=0)  # mtime=0: same input -> same bytes
 
 
+def write_parts(
+    store: ObjectStore,
+    logical_hour: datetime,
+    records: list[dict],
+    batch_id: str,
+    source: str = SOURCE,
+) -> list[dict]:
+    """Step 1: write part files under new names (containing batch_id). Nothing is live yet."""
+    prefix = partition_prefix(logical_hour, source)
+    files = []
+    for n, i in enumerate(range(0, len(records), PART_RECORDS)):
+        data = _encode(records[i : i + PART_RECORDS])
+        key = f"{prefix}part-{batch_id}-{n:05d}.jsonl.gz"
+        store.put(key, data)
+        files.append(
+            {
+                "key": key,
+                "records": len(records[i : i + PART_RECORDS]),
+                "bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }
+        )
+    return files  # an empty batch has no part files, only (later) a manifest
+
+
+def commit_manifest(
+    store: ObjectStore,
+    logical_hour: datetime,
+    files: list[dict],
+    *,
+    run_id: str,
+    window_start: datetime,
+    window_end: datetime,
+    summary: dict,
+    extract_stats: dict | None = None,
+    source: str = SOURCE,
+) -> dict:
+    """Steps 2 and 3: one atomic manifest PUT makes `files` the partition, then clean up."""
+    prefix = partition_prefix(logical_hour, source)
+    manifest = {
+        "source": source,
+        "synthetic_data": True,
+        "run_id": run_id,
+        "logical_hour": floor_hour(logical_hour).isoformat(),
+        "window_start": window_start.astimezone(UTC).isoformat(),
+        "window_end": window_end.astimezone(UTC).isoformat(),
+        "landed_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        **summary,
+        "files": files,
+        "extract_stats": extract_stats or {},
+    }
+    # 2. commit: one atomic PUT makes the new batch the partition's contents
+    store.put(prefix + MANIFEST, json.dumps(manifest, indent=2).encode())
+
+    # 3. clean up anything the manifest doesn't list (previous runs, crashed attempts)
+    keep = {f["key"] for f in files} | {prefix + MANIFEST}
+    stale = [k for k in store.list(prefix) if k not in keep]
+    if stale:
+        store.delete(stale)
+    return manifest
+
+
 def land_batch(
     store: ObjectStore,
     logical_hour: datetime,
@@ -100,51 +171,21 @@ def land_batch(
     extract_stats: dict | None = None,
     source: str = SOURCE,
 ) -> dict:
-    """Write one run's records to the hour's partition and commit it. Returns the manifest."""
+    """All three steps at once (the Airflow DAG runs step 1 and steps 2-3 as separate tasks)."""
     records = list(records)
     run_id = run_id or new_run_id(logical_hour)
-    prefix = partition_prefix(logical_hour, source)
-
-    # 1. part files: new names, so nothing the current manifest points at is overwritten
-    files = []
-    for n, i in enumerate(range(0, max(len(records), 1), PART_RECORDS)):
-        chunk = records[i : i + PART_RECORDS]
-        if not chunk:
-            break  # an empty batch has no part files, only a manifest
-        data = _encode(chunk)
-        key = f"{prefix}part-{run_id}-{n:05d}.jsonl.gz"
-        store.put(key, data)
-        files.append(
-            {
-                "key": key,
-                "records": len(chunk),
-                "bytes": len(data),
-                "sha256": hashlib.sha256(data).hexdigest(),
-            }
-        )
-
-    manifest = {
-        "source": source,
-        "synthetic_data": True,
-        "run_id": run_id,
-        "logical_hour": floor_hour(logical_hour).isoformat(),
-        "window_start": window_start.astimezone(UTC).isoformat(),
-        "window_end": window_end.astimezone(UTC).isoformat(),
-        "landed_at": datetime.now(UTC).isoformat(timespec="seconds"),
-        **_summarise(records),
-        "files": files,
-        "extract_stats": extract_stats or {},
-    }
-
-    # 2. commit: one atomic PUT makes the new batch the partition's contents
-    store.put(prefix + MANIFEST, json.dumps(manifest, indent=2).encode())
-
-    # 3. clean up anything the manifest doesn't list (previous runs, crashed attempts)
-    keep = {f["key"] for f in files} | {prefix + MANIFEST}
-    stale = [k for k in store.list(prefix) if k not in keep]
-    if stale:
-        store.delete(stale)
-    return manifest
+    files = write_parts(store, logical_hour, records, run_id, source)
+    return commit_manifest(
+        store,
+        logical_hour,
+        files,
+        run_id=run_id,
+        window_start=window_start,
+        window_end=window_end,
+        summary=summarise(records),
+        extract_stats=extract_stats,
+        source=source,
+    )
 
 
 def read_manifest(store: ObjectStore, logical_hour: datetime, source: str = SOURCE) -> dict:
