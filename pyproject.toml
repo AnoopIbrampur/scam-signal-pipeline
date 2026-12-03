@@ -28,6 +28,8 @@ ignore = ["ANN401"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Starlette now prefers httpx2 for TestClient; httpx still works. Not adding a dependency for it.
+filterwarnings = ["ignore:Using `httpx` with `starlette.testclient`"]
 
 [tool.uv]
 package = false
