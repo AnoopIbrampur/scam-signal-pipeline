@@ -43,5 +43,5 @@ demo-silent-failure:  ## Reproduce incident 1 (Phase 8)
 demo-schema-drift:  ## Reproduce incident 2 (Phase 8)
 	@echo "Not built yet: arrives in Phase 8."
 
-benchmark:  ## Concurrency + query benchmarks (Phases 2 and 5)
-	@echo "Not built yet: arrives in Phase 2."
+benchmark:  ## Concurrency benchmark (needs `make up`); writes docs/benchmarks.md
+	PYTHONPATH=. uv run python scripts/benchmark_concurrency.py

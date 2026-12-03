@@ -16,14 +16,15 @@ import asyncio
 import os
 import random
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-from starlette.concurrency import run_in_threadpool
 
 from mock_crm.chaos import Chaos, SimClock, TokenBucket
 from mock_crm.generate import TS_FORMAT
@@ -81,6 +82,10 @@ def create_app(db_path: Path | None = None, seed: int | None = None) -> FastAPI:
     app = FastAPI(title="Mock CRM API (synthetic data)")
     state = app.state
     state.rng = random.Random(seed)
+    # ONE thread for all SQLite reads. Measured in this container: 8 threads querying SQLite
+    # at once dropped throughput from ~190 to ~12 queries/s (lock contention inside SQLite),
+    # while a single thread keeps ~190/s. The event loop still never blocks on the DB.
+    db_thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sqlite")
 
     def reset() -> None:
         state.chaos = Chaos.from_env()
@@ -134,10 +139,9 @@ def create_app(db_path: Path | None = None, seed: int | None = None) -> FastAPI:
         since = parse_ts(updated_since, "updated_since") if updated_since else None
         before = parse_ts(updated_before, "updated_before") if updated_before else None
 
-        # SQLite calls block, so run them on a worker thread and keep the event loop free.
-        page = await run_in_threadpool(
-            fetch_page, db, state.clock.now_str(), since, before, cur, limit
-        )
+        # SQLite calls block, so run them on the DB thread and keep the event loop free.
+        query = partial(fetch_page, db, state.clock.now_str(), since, before, cur, limit)
+        page = await asyncio.get_running_loop().run_in_executor(db_thread, query)
         state.counts["200"] += 1
         data = [serialize(r, chaos.schema_version) for r in page.rows]
         return JSONResponse({"data": data, "next_cursor": page.next_cursor})
