@@ -144,12 +144,14 @@ def run_hour(hour: datetime, extra_env: dict[str, str] | None = None) -> str:
     _seq[0] += 7
     logical = hour + timedelta(hours=1, seconds=1 + _seq[0] % 3500)
     res = airflow("dags", "test", DAG, logical.isoformat(), env={**BASE_ENV, **(extra_env or {})})
-    text = res.stdout + res.stderr
-    if "state=success" in text or "state=DagRunState.SUCCESS" in text:
-        return "success"
-    if "state=failed" in text or "state=DagRunState.FAILED" in text:
-        return "failed"
-    (ROOT / "scratch-demo-last.log").write_text(text)
+    # The run's final state from Airflow's own database. (Grepping the test output for
+    # "state=success" is wrong: every task that succeeded prints that too.)
+    out = airflow("dags", "list-runs", DAG, "-o", "json").stdout
+    runs = json.loads(out[out.find("[") :]) if "[" in out else []
+    for run in runs:
+        if run["logical_date"] == logical.isoformat():
+            return run["state"]
+    (ROOT / "scratch-demo-last.log").write_text(res.stdout + res.stderr)
     return f"unknown (exit {res.returncode}; output in scratch-demo-last.log)"
 
 
@@ -215,18 +217,65 @@ def duplicates(conn: psycopg.Connection) -> int:
     ).fetchone()[0]
 
 
-def api_truth(start: datetime, end: datetime) -> set[tuple[str, datetime]]:
+def api_latest(start: datetime, end: datetime) -> dict[str, dict]:
     """Straight from the API, no pipeline: the newest version of every record updated in
     [start, end), as of the mock's current clock. The yardstick for "no data lost"."""
     result = asyncio.run(CrmClient(BASE, max_attempts=6).fetch_range(start, end))
-    newest: dict[str, str] = {}
+    newest: dict[str, dict] = {}
     for r in result.records:
-        rid, ts = r["record_id"], r["updated_at"]
-        if ts > newest.get(rid, ""):
-            newest[rid] = ts
+        if r["updated_at"] > newest.get(r["record_id"], {}).get("updated_at", ""):
+            newest[r["record_id"]] = r
+    return newest
+
+
+def _ts(value: str) -> datetime:
+    return datetime.strptime(value, "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC)
+
+
+def api_truth(start: datetime, end: datetime) -> set[tuple[str, datetime]]:
+    return {(rid, _ts(r["updated_at"])) for rid, r in api_latest(start, end).items()}
+
+
+# The business columns compared between the API (v1 shape) and the warehouse.
+COMPARED = ("record_id", "customer_phone", "is_scam", "created_at", "updated_at", "channel")
+
+
+def api_rows(start: datetime, end: datetime) -> set[tuple]:
+    """api_latest as comparable tuples. Needs the mock serving schema v1."""
     return {
-        (rid, datetime.strptime(ts, "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC))
-        for rid, ts in newest.items()
+        (
+            rid,
+            r["customer_phone"],
+            bool(r["is_scam"]),
+            _ts(r["created_at"]),
+            _ts(r["updated_at"]),
+            r["channel"],
+        )
+        for rid, r in api_latest(start, end).items()
+    }
+
+
+def core_rows(conn: psycopg.Connection) -> set[tuple]:
+    return set(conn.execute(f"SELECT {', '.join(COMPARED)} FROM core.customer_interactions"))
+
+
+def compare_with_api(conn: psycopg.Connection, start: datetime, end: datetime) -> dict:
+    """The warehouse vs the API, as of the mock's current clock (end of window + RUN_DELAY).
+
+    One subtlety: a record updated in the window AND again after `end` (but before the clock)
+    is, correctly, in the warehouse at its older version: the newer one is the next hour's job.
+    The API only serves current versions, so it no longer lists that record for this window.
+    Those show up as "extra"; they're accepted only if the API confirms a version after `end`.
+    """
+    truth, have = api_rows(start, end), core_rows(conn)
+    newer_after_end = set(api_latest(end, end + RUN_DELAY))
+    extra = have - truth
+    return {
+        "truth": len(truth),
+        "have": len(have),
+        "missing": len(truth - have),
+        "extra": len(extra),
+        "extra_explained": all(row[0] in newer_after_end for row in extra),
     }
 
 

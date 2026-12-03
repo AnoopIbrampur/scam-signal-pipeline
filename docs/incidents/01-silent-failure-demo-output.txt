@@ -13,11 +13,11 @@ demo-silent-failure: a reproduction on SYNTHETIC data (no real customers, no com
 
 == Prometheus, with the source clock at the end of the outage
    (waiting for the next scrape and rule evaluation...)
-   CrmDataFreshnessLagHigh: pending (t+10s)
-   CrmDataFreshnessLagHigh: firing (t+86s)
+   CrmDataFreshnessLagHigh: pending (t+15s)
+   CrmDataFreshnessLagHigh: firing (t+75s)
    crm:data_lag_seconds      = 3.08 h   (source clock - newest record in the warehouse)
    crm:watermark_lag_seconds = 5 min   (source clock - watermark: looks healthy, and is wrong)
-   [PASS] CrmDataFreshnessLagHigh fired (86 s after the last outage run)
+   [PASS] CrmDataFreshnessLagHigh fired (75 s after the last outage run)
    [PASS] CrmZeroRowsTwoRuns is firing too (3 empty runs in a row)
    [PASS] nothing says a task FAILED: from Airflow's side all is well
 
@@ -35,7 +35,7 @@ demo-silent-failure: a reproduction on SYNTHETIC data (no real customers, no com
    [PASS] outage hours fail RED; H0 and H4 succeed
    [PASS] the watermark stayed at 12-03 18:59:59 through the outage
    [PASS] H4 caught up: 9074 rows; every hour present: 18:00=2723, 19:00=2557, 20:00=2461, 21:00=2122, 22:00=1933
-   CrmDataFreshnessLagHigh: resolved (t+45s)
+   CrmDataFreshnessLagHigh: resolved (t+0s)
    [PASS] the freshness alert resolved once the data was current
 
 == Did anything get lost?
@@ -45,12 +45,13 @@ demo-silent-failure: a reproduction on SYNTHETIC data (no real customers, no com
    lost records were last updated 12-03 18:59:12 .. 12-03 21:44:59
    [PASS] every lost record became visible during the outage (1 of them late arrivals stamped just before it)
    [PASS] the fixed run has every record the API has: nothing lost
+   [PASS] fixed warehouse matches the API row for row on record_id, customer_phone, is_scam, created_at, updated_at, channel (1 extra, each updated again after the window)
    [PASS] no duplicate record_ids in either warehouse
 
 == Numbers for docs/incidents/01-silent-failure.md
    outage: 19:00-22:00 (3 h); buggy watermark after the outage: 12-03 22:00:00; fixed watermark: 12-03 18:59:59
    records lost by the buggy code: 6619 of 12505
-   freshness alert fired: 86 s after the last outage run; data lag then 3.08 h, watermark lag 5 min
+   freshness alert fired: 75 s after the last outage run; data lag then 3.08 h, watermark lag 5 min
 
 == Cleanup
    mock CRM back on the wall clock, chaos settings restored, main DAG unpaused again

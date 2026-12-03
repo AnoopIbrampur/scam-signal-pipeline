@@ -21,6 +21,8 @@ not move, and the first run after the outage reads everything since the watermar
 
 from __future__ import annotations
 
+import os
+import time
 from datetime import datetime, timedelta
 
 import demo_common as d
@@ -127,6 +129,11 @@ def main() -> None:
             "nothing says a task FAILED: from Airflow's side all is well",
         )
 
+        hold = int(os.getenv("DEMO_HOLD_SECONDS", "0"))
+        if hold:  # time to look at Grafana (http://localhost:3000) while the alert is firing
+            d.say(f"   holding {hold} s: open Grafana now")
+            time.sleep(hold)
+
         d.step("API back: H4 with the buggy code")
         # same sandbox: H4 runs on top of scenario A's state
         d.crm_config(outage=False)
@@ -191,6 +198,15 @@ def main() -> None:
             ),
         )
         d.check(not lost_fixed, "the fixed run has every record the API has: nothing lost")
+        cmp = d.compare_with_api(
+            d.wh.connect(d.DEMO_DSN_HOST), h0 - LOOKBACK, h4 + timedelta(hours=1)
+        )
+        d.check(
+            cmp["missing"] == 0 and cmp["extra_explained"],
+            "fixed warehouse matches the API row for row on "
+            + ", ".join(d.COMPARED)
+            + f" ({cmp['extra']} extra, each updated again after the window)",
+        )
         d.check(
             fixed_snap["dupes"] == 0 and buggy_snap["dupes"] == 0,
             "no duplicate record_ids in either warehouse",

@@ -1,0 +1,53 @@
+uv run python scripts/demo_schema_drift.py
+demo-schema-drift: a reproduction on SYNTHETIC data (no real customers, no company code).
+
+== H0, H1 on schema v1, pipeline as it was before the fix
+   12-03 18:00  v1  success
+   [PASS] 18:00 green
+   12-03 19:00  v1  success
+   [PASS] 19:00 green
+
+== The CRM switches to schema v2 (no announcement, same endpoint, still 200 OK)
+   12-03 20:00  v2  failed
+   [PASS] 20:00 FAILED loudly at the contract
+   12-03 21:00  v2  failed
+   [PASS] 21:00 FAILED loudly at the contract
+   [PASS] watermark held at 19:59:59
+   [PASS] no v2 record reached the warehouse
+   [PASS] 20:00 raw v2 pages committed to S3 before validation (3135 records)
+   [PASS] 21:00 raw v2 pages committed to S3 before validation (5249 records)
+   ops.load_runs: failed: validate: AirflowFailException: 3135/3135 records (100.0%) failed the schema contract, abo; failed: validate: AirflowFailException: 5249/5249 records (100.0%) failed the schema contract, abo
+
+== Prometheus
+   CrmDagTaskFailed: firing (t+5s)
+   [PASS] CrmDagTaskFailed fired: someone gets told
+
+== The fix: v2 adapter on, reprocess H2 and H3 from S3 (no API calls)
+   [PASS] reprocess 20:00 exit 0
+   [PASS] reprocess 21:00 exit 0
+   [PASS] reprocessing made 0 API requests
+   [PASS] no duplicate record_ids
+
+== Run an hour twice: reprocess H3 again
+   [PASS] identical warehouse after re-running H3, no duplicates
+
+== H4: a normal hourly run, schema still v2, fix in place
+   [PASS] H4 green on v2
+   CrmDagTaskFailed: resolved (t+25s)
+   [PASS] CrmDagTaskFailed resolved after the successful run
+
+== Is the warehouse right? Compare every row with the API speaking v1
+   API (v1): 12505 records; warehouse: 12507 records
+   [PASS] every API record is in the warehouse, identical on record_id, customer_phone, is_scam, created_at, updated_at, channel
+   [PASS] 2 extra record(s), each updated again after 23:00 (next hour's run takes the newer version)
+   by hour of last update: 18:00=2723, 19:00=2557, 20:00=2462, 21:00=2122, 22:00=1933
+
+== Numbers for docs/incidents/02-schema-drift.md
+   drifted hours: 20:00 and 21:00; both failed at validate; reprocessed from S3 with 0 API calls
+   warehouse after the fix: 12507 records, 0 missing, 0 duplicates
+
+== Cleanup
+   mock CRM back on the wall clock, chaos settings restored, main DAG unpaused again
+   [PASS] main warehouse untouched (load_runs, watermark)
+
+demo-schema-drift: all checks passed.

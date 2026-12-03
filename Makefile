@@ -120,8 +120,8 @@ test-alerts:  ## Check the Prometheus alert rules and run their unit tests (prom
 demo-silent-failure:  ## Reproduce incident 1: green DAG, stale data (needs `make up`, ~5 min)
 	uv run python scripts/demo_silent_failure.py
 
-demo-schema-drift:  ## Reproduce incident 2 (Phase 8)
-	@echo "Not built yet: arrives in Phase 8."
+demo-schema-drift:  ## Reproduce incident 2: unannounced schema change (needs `make up`, ~3 min)
+	uv run python scripts/demo_schema_drift.py
 
 benchmark:  ## Concurrency benchmark (needs `make up`); writes docs/benchmarks.md
 	uv run python scripts/benchmark_concurrency.py
