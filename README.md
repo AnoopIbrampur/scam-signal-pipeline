@@ -9,7 +9,7 @@ in S3, validates them against a schema contract, loads them incrementally into a
 (watermark + MERGE), models them as a star schema, and monitors freshness and quality. The
 records feed a scam/spam classifier.
 
-**Status:** Phase 4 (mock CRM API → async extractor → S3 raw zone → schema contract → watermark + MERGE into Postgres → star schema). Later phases fill in each stage. `LEARNING.md` explains every
+**Status:** Phase 6 (mock CRM API → async extractor → S3 raw zone → schema contract → watermark + MERGE into Postgres → star schema, scheduled hourly by an Airflow DAG). Later phases fill in each stage. `LEARNING.md` explains every
 piece as it is built.
 
 ## Quickstart
@@ -81,3 +81,22 @@ make benchmark-queries   # flat table vs star, same answers checked (docs/benchm
 ```
 
 Business queries live in `sql/examples/`.
+
+## Airflow DAG
+
+`crm_customers_hourly` runs every hour: extract → land_raw → validate → load_staging → merge →
+advance_watermark → build_star_schema → data_quality_checks. It starts paused.
+
+```bash
+make dag-check                                       # parse errors + task list
+make unpause                                         # start; catches up from CRM_DAG_START_DATE (.env)
+make runs                                            # runs and the hour each one owns
+make rerun-hour HOUR=2026-12-03T06:00:00+00:00       # clear one hour so it runs again
+make backfill FROM=2026-12-03T02:00:00+00:00 TO=2026-12-03T05:00:00+00:00
+make state                                           # the warehouse's own run log + watermark
+```
+
+Retries 3× with exponential backoff (schema-contract violations fail at once, no retries). A task
+that fails for good pushes `crm_task_last_failure_timestamp_seconds` to the Pushgateway, marks the
+run failed in `ops.load_runs`, and posts to Slack if `SLACK_WEBHOOK_URL` is set. A DeadlineAlert
+fires if a run isn't done 45 minutes after it was queued.
