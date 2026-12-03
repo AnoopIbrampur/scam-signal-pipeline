@@ -223,3 +223,117 @@ between "check tokens" and "take a token", so no other request can sneak in betw
 - `/admin/*` has no authentication. It's a local test tool.
 - The dataset is frozen at generation time; after the 14 future days run out, no new records
   arrive. `make clean && make up` regenerates around the new "now".
+
+---
+
+## Phase 2: extraction + concurrency
+
+Code: `pipeline/extract.py` (the real client), `scripts/benchmark_concurrency.py`,
+`mock_crm/sqlite_contention.py`. Tests: `tests/test_extract.py`. Results: `docs/benchmarks.md`.
+
+### How the extractor works
+1. Split the requested range into **windows** (default 1 hour) that don't overlap:
+   `[10:00, 11:00)`, `[11:00, 12:00)`, ...
+2. Inside a window, follow the cursor **page by page**. That part can't be parallel: you
+   only learn page 2's cursor from page 1's response.
+3. Run several windows **at the same time**, at most `concurrency` (an `asyncio.Semaphore`).
+   This is the general trick for speeding up cursor-paginated APIs: split the key space, then
+   parallelise across the pieces.
+4. `asyncio.gather` waits for all windows and **raises if any one fails**. Nothing is
+   swallowed: the Airflow task goes red and retries. (Phase 8's silent-failure incident is what
+   happens when someone wraps this in `try/except: log` instead.)
+
+> **Q: The API uses cursor pagination. How do you fetch faster?**
+> You can't parallelise one cursor chain, so partition the query (by time window or ID range),
+> page through each partition sequentially, and run partitions concurrently with a cap.
+
+### Retries (tenacity)
+| Response | What we do | Why |
+|---|---|---|
+| 429 | wait exactly `Retry-After` seconds, retry | the server told us when to come back |
+| 5xx, timeout, dropped connection | exponential backoff with jitter (~0.5, 1, 2, 4 s ... capped at 30 s), up to 6 attempts | transient; jitter stops all clients retrying in sync |
+| other 4xx | raise immediately | retrying a bad request just fails again |
+| still failing after the last attempt | **raise the real error** (`reraise=True`) | fail loudly; Airflow will retry the task later |
+
+Tested with 30% random 500s: all 4,000 test records arrive, each exactly once, and the number of
+retries equals the number of 500s. A fake `sleep` lets the tests check the waits (e.g. exactly 7 s
+for `Retry-After: 7`) without actually waiting.
+
+> **Q: How do you make an API extractor reliable?**
+> Retry only what's transient (429/5xx/timeouts), back off exponentially with jitter, honour
+> `Retry-After`, cap the attempts, then fail loudly. Make the downstream load idempotent so a
+> retried or re-run extraction can't create duplicates.
+
+### Threading vs asyncio vs multiprocessing (plain English)
+- **Threads**: several workers in one process, scheduled by the **operating system**.
+  The OS can pause a thread at *any* moment and switch to another: that's **preemptive**
+  scheduling.
+- **asyncio**: one thread running an **event loop**. A coroutine runs until it hits `await`
+  (e.g. waiting for a network reply), then voluntarily hands control back so the loop can run
+  another one. That's **cooperative** scheduling: nobody gets interrupted, they take turns.
+- **Processes**: separate Python interpreters, each with its own memory and its own GIL. They
+  really do run in parallel on multiple cores, but start-up and passing data between them
+  (pickling) cost something.
+
+**The GIL** (Global Interpreter Lock): in standard CPython only one thread at a time can execute
+Python bytecode. Threads still help with I/O, because a thread waiting on the network *releases*
+the GIL. They don't help with pure-Python computation. C code that releases the GIL (hashlib on
+large buffers, NumPy, most of zlib) can run in parallel on threads. (Python 3.13+ has an optional
+"free-threaded" build without the GIL; it's still opt-in.)
+
+**What our benchmark actually showed** (`docs/benchmarks.md`):
+- I/O with 100 ms latency per request: sequential **8.3 s**, threads **1.2–1.4 s**, asyncio
+  **1.5 s**. Both ~6x faster, roughly equal: both overlap the waiting.
+- With no latency, every approach took ~1.4 s. The server's single DB thread is the bottleneck,
+  so client-side concurrency had nothing left to overlap (Amdahl's law).
+- Pure-Python CPU work: 1 thread 9.4 s, 4 threads 8.9 s (**no gain, the GIL**), 4 processes
+  4.0 s (**2.4x**; not 4x because of start-up and pickling costs).
+- hashlib on 4 MB buffers: 4 threads **4.5x** faster (that C code releases the GIL), 4 processes
+  **10x slower** (copying 128 MB to the workers cost more than the work).
+- A surprise we didn't plan: SQLite queried from 8 threads in one process dropped from ~170 to
+  ~14 queries/s, while 8 processes reached ~1,150/s. Fix: the mock API sends all DB reads through
+  one thread. Lesson: **measure; don't assume threads help.**
+
+### Why one blocking call freezes the event loop
+The event loop can only switch at an `await`. `requests.get()` or `time.sleep()` inside a
+coroutine never awaits; it just sits on the only thread until it's done. Every other coroutine,
+and every other request on an async server, waits too. Our "asyncio + blocking call" variant used
+`gather` and a semaphore, so it *looks* concurrent, but it ran in **8.1 s, the same as sequential
+(8.3 s)**. Fixes: use an async library (`httpx.AsyncClient`, `asyncio.sleep`), or push blocking
+work to a thread with `run_in_executor` / `asyncio.to_thread`. That's exactly what the mock
+API does for SQLite.
+
+### Race conditions
+A race condition is when the result depends on the timing of two workers touching shared state.
+Classic: two threads both run `count += 1`, which is really read, add, write. They both read 5
+and both write 6, so one increment is lost. With threads, preemption can happen *between* those
+steps, so you need a `Lock`. With asyncio, a switch can only happen at an `await`, so code with no
+`await` in the middle is safe. That's why the extractor's shared `stats` counters and the mock
+API's token bucket need no locks. But a check-then-act split by an `await` (`if x: await ...;
+x -= 1`) can still race in asyncio.
+
+### Why FastAPI is async
+A web server spends most of its time waiting: on databases, other APIs, the client's network.
+With `async def` handlers, one process can keep thousands of requests in flight on one event
+loop instead of needing a thread per request. FastAPI runs plain `def` handlers in a threadpool
+so they don't block the loop. The trap is writing `async def` and then calling something
+blocking inside it.
+
+### When to use which
+| Work | Use | Why |
+|---|---|---|
+| Many network calls / waiting | **asyncio** (or threads) | overlap the waiting; asyncio scales to thousands of connections cheaply |
+| Blocking library with no async version | **threads** | lets you overlap I/O without rewriting the library |
+| Heavy pure-Python computation | **processes** | bypasses the GIL; only worth it if the work outweighs start-up and data transfer |
+| Computation in C that releases the GIL | **threads** | parallel without the copy cost |
+
+### 30-second spoken answer (memorise)
+> "Threads are scheduled preemptively by the OS; asyncio is one thread where coroutines take
+> turns cooperatively at each `await`; processes are separate interpreters. In CPython the GIL
+> lets only one thread run Python code at a time, so threads and asyncio help with **waiting**,
+> not computing. In my pipeline's benchmark, fetching from an API with 100 ms latency went from
+> 8.3 seconds sequential to about 1.3 with either threads or asyncio. Pure-Python CPU work got no
+> gain from 4 threads, but 2.4x from 4 processes. And one blocking call inside async code made it
+> exactly as slow as sequential. So: asyncio for lots of I/O, processes for CPU, never block the
+> event loop, and measure, because in that same benchmark SQLite actually got slower with more
+> threads."

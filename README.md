@@ -9,7 +9,7 @@ in S3, validates them against a schema contract, loads them incrementally into a
 (watermark + MERGE), models them as a star schema, and monitors freshness and quality. The
 records feed a scam/spam classifier.
 
-**Status:** Phase 1 (mock CRM API with 2M synthetic records). Later phases fill in each stage. `LEARNING.md` explains every
+**Status:** Phase 2 (mock CRM API + async extractor + concurrency benchmark). Later phases fill in each stage. `LEARNING.md` explains every
 piece as it is built.
 
 ## Quickstart
