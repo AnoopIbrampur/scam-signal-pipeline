@@ -35,6 +35,9 @@ REGIONS = ["northeast", "southeast", "midwest", "southwest", "west", "northwest"
 # Synthetic per-region risk, so "top risky regions" (Phase 5) has a real answer to find.
 REGION_RISK = {"southeast": 0.5, "southwest": 0.3, "west": 0.2}
 UPDATE_FRACTION = 0.12  # share of records that get a second version later
+# Late arrivals: a version stamped updated_at=10:58 that only becomes visible (commits) at
+# 11:04, like a long database transaction in the real CRM. 1% of versions, 1-10 minutes late.
+LATE_FRACTION = 0.01
 
 SCHEMA_SQL = """
 CREATE TABLE record_versions (
@@ -52,8 +55,9 @@ CREATE TABLE record_versions (
     reported_by_customer     INTEGER NOT NULL,
     is_scam                  INTEGER NOT NULL,
     created_at               TEXT    NOT NULL,
-    updated_at               TEXT    NOT NULL,  -- when this version became current
-    superseded_at            TEXT,              -- when the next version replaced it (NULL = latest)
+    updated_at               TEXT    NOT NULL,  -- the timestamp the record carries
+    visible_at               TEXT    NOT NULL,  -- when the API can first see it (late commits)
+    superseded_at            TEXT,              -- when the next version became visible
     PRIMARY KEY (record_id, version)
 );
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -118,6 +122,14 @@ def make_customers(rng: random.Random, n: int, timeline_start: datetime) -> list
     return customers
 
 
+def visible_after(rng: random.Random, updated_at: str) -> str:
+    """Most versions are visible the moment they're stamped; a few commit minutes later."""
+    if rng.random() >= LATE_FRACTION:
+        return updated_at
+    late = datetime.strptime(updated_at, TS_FORMAT) + timedelta(seconds=rng.randint(60, 600))
+    return late.strftime(TS_FORMAT)
+
+
 def make_record(rng: random.Random, i: int, created: datetime, cust: Customer) -> dict:
     channel = rng.choices(CHANNELS, CHANNEL_WEIGHTS)[0]
     region = rng.choice(REGIONS)
@@ -143,6 +155,7 @@ def make_record(rng: random.Random, i: int, created: datetime, cust: Customer) -
         "is_scam": is_scam,
         "created_at": created.strftime(TS_FORMAT),
         "updated_at": created.strftime(TS_FORMAT),
+        "visible_at": visible_after(rng, created.strftime(TS_FORMAT)),
         "superseded_at": None,
     }
 
@@ -152,13 +165,14 @@ def make_update(rng: random.Random, rec: dict, created: datetime) -> dict:
     # Most updates land within hours, some days later (exponential, mean ~1 day, min 5 min).
     delay = timedelta(minutes=5) + timedelta(seconds=rng.expovariate(1 / 86_400))
     new = dict(rec, version=2, updated_at=(created + delay).strftime(TS_FORMAT))
+    new["visible_at"] = visible_after(rng, new["updated_at"])
     if rec["is_scam"] and rng.random() < 0.6:
         new["reported_by_customer"] = 1  # the customer came back and reported it
     elif rng.random() < 0.03:
         new["is_scam"] = 1 - rec["is_scam"]  # investigation corrected the label
     else:
         new["message_length"] = rec["message_length"] + rng.randint(20, 600)  # conversation grew
-    rec["superseded_at"] = new["updated_at"]
+    rec["superseded_at"] = new["visible_at"]
     return new
 
 
@@ -178,6 +192,7 @@ COLUMNS = [
     "is_scam",
     "created_at",
     "updated_at",
+    "visible_at",
     "superseded_at",
 ]
 INSERT_SQL = (

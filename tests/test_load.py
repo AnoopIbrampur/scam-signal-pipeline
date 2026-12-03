@@ -225,31 +225,54 @@ def test_rerunning_an_hour_changes_nothing(conn, api):
     assert s.counts.inserted == 0 and s.counts.updated == 0
 
 
-def test_hourly_incremental_equals_full_reload(conn, api):
-    """24 hourly runs, each seeing the API at the end of its hour, must produce exactly the
-    same table as one full rebuild at the end of the day."""
-    store = MemoryStore()
+SNAPSHOT_COLS = (
+    "SELECT record_id, updated_at, is_scam, reported_by_customer, message_length "
+    "FROM core.customer_interactions ORDER BY 1"
+)
+
+
+def incremental_vs_full(conn, api, lookback):
+    """24 hourly runs, then one full rebuild over the same span. Returns both tables.
+
+    Each run sees the API one second before the end of its hour. (At exactly the boundary,
+    a record whose new version is stamped 00:00:00 would be hidden from BOTH sides of the
+    window: the old version is superseded, the new one is outside it.)
+    """
+    store, cfg = MemoryStore(), RunConfig(lookback=lookback)
     for h in range(24):
         hour = DAY_START + timedelta(hours=h)
-        at(api, hour + timedelta(hours=1))
-        run_hour(hour, store=store, conn=conn, client=client(api))
-    incremental = conn.execute(
-        "SELECT record_id, updated_at, is_scam, reported_by_customer, message_length "
-        "FROM core.customer_interactions ORDER BY 1"
-    ).fetchall()
-    unchanged = conn.execute("SELECT SUM(rows_unchanged) FROM ops.load_runs").fetchone()[0]
-
+        at(api, hour + timedelta(hours=1, seconds=-1))
+        run_hour(hour, store=store, conn=conn, client=client(api), cfg=cfg)
+    incremental = conn.execute(SNAPSHOT_COLS).fetchall()
     full_reload(
-        conn,
-        client(api),
-        since=DAY_START - timedelta(minutes=15),
-        until=DAY_START + timedelta(hours=24),
+        conn, client(api), since=DAY_START - lookback, until=DAY_START + timedelta(hours=24)
     )
-    rebuilt = conn.execute(
-        "SELECT record_id, updated_at, is_scam, reported_by_customer, message_length "
-        "FROM core.customer_interactions ORDER BY 1"
-    ).fetchall()
+    return incremental, conn.execute(SNAPSHOT_COLS).fetchall()
 
+
+def test_hourly_incremental_equals_full_reload(conn, api):
+    incremental, rebuilt = incremental_vs_full(conn, api, timedelta(minutes=15))
     assert len(incremental) > 1000
     assert incremental == rebuilt
+    unchanged = conn.execute(
+        "SELECT SUM(rows_unchanged) FROM ops.load_runs WHERE mode='incremental'"
+    ).fetchone()[0]
     assert unchanged > 0  # the lookback overlap happened, and MERGE absorbed it
+
+
+def test_without_lookback_late_arrivals_are_lost_forever(conn, api, db):
+    """~1% of versions commit minutes after their updated_at. With no lookback, a run whose
+    watermark has already passed their timestamp never asks for them again."""
+    incremental, rebuilt = incremental_vs_full(conn, api, timedelta(0))
+    lost = {r[0] for r in rebuilt} - {r[0] for r in incremental}
+    assert lost, "expected some late-arriving records to be missed"
+    import sqlite3
+
+    with sqlite3.connect(db) as lite:
+        late = {
+            rid
+            for (rid,) in lite.execute(
+                "SELECT record_id FROM record_versions WHERE visible_at > updated_at"
+            )
+        }
+    assert lost <= late  # every lost record is a late arrival, nothing else

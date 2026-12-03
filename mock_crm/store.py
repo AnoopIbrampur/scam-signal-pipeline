@@ -15,7 +15,7 @@ from pathlib import Path
 from mock_crm.generate import COLUMNS
 
 # superseded_at is our bookkeeping, not part of the API record.
-API_COLUMNS = [c for c in COLUMNS if c not in ("version", "superseded_at")]
+API_COLUMNS = [c for c in COLUMNS if c not in ("version", "visible_at", "superseded_at")]
 
 
 class InvalidCursorError(ValueError):
@@ -66,11 +66,13 @@ def fetch_page(
 ) -> Page:
     """One page of records whose current version changed in [updated_since, updated_before).
 
-    "Current" means: as the record looked at `now`. A version is current at `now` if it
-    started at or before `now` and nothing replaced it yet. Rows come in (updated_at,
-    record_id) order, and the cursor says where the previous page stopped: keyset pagination.
+    "Current" means: as the record looked at `now`. A version is current at `now` if it had
+    become visible by `now` and no newer version had. Visibility is usually the same moment
+    as updated_at, but ~1% of versions commit a few minutes late (see generate.py).
+    Rows come in (updated_at, record_id) order, and the cursor says where the previous page
+    stopped: keyset pagination.
     """
-    where = ["updated_at <= :now", "(superseded_at IS NULL OR superseded_at > :now)"]
+    where = ["visible_at <= :now", "(superseded_at IS NULL OR superseded_at > :now)"]
     params: dict[str, str | int] = {"now": now, "limit": limit + 1}
     if updated_since:
         where.append("updated_at >= :since")  # inclusive: see LEARNING.md, Phase 1
