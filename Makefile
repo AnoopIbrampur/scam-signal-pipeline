@@ -1,4 +1,4 @@
-.PHONY: help up down clean ps logs test lint format land show load reprocess full-reload state psql benchmark-load demo-silent-failure demo-schema-drift benchmark
+.PHONY: help up down clean ps logs test lint format land show load reprocess full-reload state psql star benchmark-load benchmark-queries demo-silent-failure demo-schema-drift benchmark
 
 # Local-dev settings for commands run on the host (compose sets the same inside containers).
 export CRM_API_URL ?= http://localhost:8000
@@ -65,6 +65,9 @@ full-reload:  ## Rebuild target from the API: make full-reload SINCE=... UNTIL=.
 state:  ## Show watermark and recent runs
 	uv run python -m pipeline.cli state
 
+star:  ## Rebuild the star schema from core
+	uv run python -c "from pipeline import warehouse as wh, star; print(star.build_star(wh.connect()))"
+
 psql:  ## Open a SQL shell on the warehouse
 	docker compose exec postgres psql -U warehouse -d warehouse
 
@@ -76,6 +79,9 @@ demo-schema-drift:  ## Reproduce incident 2 (Phase 8)
 
 benchmark:  ## Concurrency benchmark (needs `make up`); writes docs/benchmarks.md
 	uv run python scripts/benchmark_concurrency.py
+
+benchmark-queries:  ## Flat table vs star schema query timings (needs loaded warehouse)
+	uv run python scripts/benchmark_queries.py
 
 benchmark-load:  ## Incremental vs full reload benchmark (needs `make up`, ~2 min)
 	uv run python scripts/benchmark_load.py

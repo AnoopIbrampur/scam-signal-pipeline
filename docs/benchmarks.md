@@ -101,3 +101,47 @@ Across the 48 incremental runs the MERGE inserted 95,237, updated 6,190 and left
 
 Incremental result vs the full reload of the same span: 0 records only in the full reload, 15 only in the incremental table, 0 with a different version. Records only in the incremental table are the ones whose newer version was stamped in the 5 minutes between the cut-off and the run: at that moment the API no longer shows their old version and the new one is outside the window, so a one-off rebuild can't see them at all, while the incremental table keeps the old version until the next hourly run picks up the new one.
 <!-- load:end -->
+
+<!-- queries:start -->
+## Raw table vs star schema (Phase 5)
+
+Measured 2026-12-03 with `make benchmark-queries` on 1,362,888 interactions (30 days), Postgres 16 in Docker. Median of 7 runs after one warm-up; each pair is checked to return the same answer.
+
+Star build (all dimensions + fact, then swap): **14.91 s**. dim_customer has 202,642 rows (customers × phone versions), fact 1,362,888.
+
+| question | flat core table (ms) | star schema (ms) | star vs flat | same answer |
+|---|---:|---:|---:|---|
+| `01_weekly_scam_rate_by_channel` | 1102 | 237 | 4.7x faster | yes |
+| `02_top_risky_regions` | 480 | 99 | 4.8x faster | yes |
+| `03_agents_most_scam_contacts` | 430 | 105 | 4.1x faster | yes |
+| `04_scam_rate_by_day_part_and_channel_type` | 688 | 198 | 3.5x faster | yes |
+| `05_scams_after_phone_change` | 2851 | 727 | 3.9x faster | yes |
+
+Storage: flat core table 314 MB; star fact 205 MB + dimensions 32 MB (all including indexes).
+<!-- queries:end -->
+
+### Why the star schema won here (and where it wouldn't)
+
+The flat queries are written as fairly as we could: the "last 7 days" filters compare the plain
+timestamp rather than converting every row to a date. The star still won every question.
+`EXPLAIN ANALYZE` shows why:
+
+- **Narrower rows.** The fact table is 205 MB against 314 MB for the flat table: integer keys
+  instead of repeated text (phone, region, agent, channel). A full scan reads about a third less.
+- **Precomputed attributes beat per-row expressions.** For query 01 the flat table groups by
+  `date_trunc('week', created_at)`, a computed expression Postgres has no statistics for. It
+  guessed badly and chose a single-threaded sort of all 1.36M rows that spilled 26 MB to disk
+  (1.4 s). The star groups by `dim_date.week_start`, a real column in a 31-row table, and got a
+  parallel in-memory hash aggregate (0.34 s). (Before `VACUUM ANALYZE` the planner happened to pick
+  a faster plan for the flat query, ~215 ms. That's why the benchmark now vacuums first: the
+  numbers were unstable without it.)
+- **Work done once instead of on every query.** Query 05 needs each customer's phone history. The
+  flat version rebuilds it with window functions over every row, every time (~2.9 s). The star
+  stores it in `dim_customer` (SCD type 2), built once per run as part of the ~16–19 s star build.
+
+Where this would shrink: Snowflake and other columnar warehouses read only the columns a query
+touches and run expressions vectorised, so a flat wide table is often about as fast there. An
+expression index or `CREATE STATISTICS` on the flat table would also fix query 01's bad estimate.
+The lasting reasons for a star schema are modelling ones: one definition of "week" or "region"
+for every team, attributes the source doesn't carry (`is_real_time`, `day_part`), and history
+(SCD2) the source can't give you.
