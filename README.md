@@ -9,7 +9,7 @@ in S3, validates them against a schema contract, loads them incrementally into a
 (watermark + MERGE), models them as a star schema, and monitors freshness and quality. The
 records feed a scam/spam classifier.
 
-**Status:** Phase 3 (mock CRM API, async extractor, raw landing zone in S3). Later phases fill in each stage. `LEARNING.md` explains every
+**Status:** Phase 4 (mock CRM API → async extractor → S3 raw zone → schema contract → watermark + MERGE into Postgres). Later phases fill in each stage. `LEARNING.md` explains every
 piece as it is built.
 
 ## Quickstart
@@ -63,3 +63,12 @@ make show HOUR=2026-12-01T12:00Z            # print that hour's manifest
 ```
 
 Browse files at http://localhost:8888/buckets/raw/crm/customers/
+
+## Incremental load
+
+```bash
+make load HOUR=2026-12-01T00:00Z HOURS=6   # extract → land → validate → MERGE → watermark
+make state                                 # watermark + last runs
+make reprocess HOUR=2026-12-01T03:00Z      # redo an hour from S3 only
+make benchmark-load                        # incremental vs full reload (docs/benchmarks.md)
+```

@@ -453,3 +453,196 @@ current numbers) and our measured sizes:
 - No S3 lifecycle rules or encryption settings locally. On AWS you'd turn on default encryption
   (SSE-S3 or KMS), block public access, and add a lifecycle policy.
 - `make land` extracts exactly `[hour, hour+1h)`. Phase 4 switches to watermark + lookback.
+
+---
+
+## Phase 4: validation + incremental load (the heart of it)
+
+Code: `pipeline/contract.py`, `pipeline/warehouse.py`, `pipeline/incremental.py`,
+`sql/warehouse/001_schema.sql`, `sql/warehouse/merge_customer_interactions.sql`.
+Tests: `tests/test_contract.py`, `tests/test_load.py` (real Postgres).
+Try it: `make load HOUR=2026-12-01T00:00Z HOURS=6`, then `make state`, then `make psql`.
+
+### The flow of one run
+```
+watermark W (ops.pipeline_state)
+  │  ask the API for [W - 15 min, end of this hour)
+  ▼
+land raw batch in S3 (Phase 3)
+  │  read it BACK from S3: the raw copy is what we validate, so we can redo it later
+  ▼
+schema contract ── rejects ──► s3://raw/quarantine/crm/customers/dt=…/hour=…/  (+ reason)
+  │  too many rejects (> 5%)? → fail the run loudly, load nothing
+  ▼
+BEGIN
+  TRUNCATE + COPY  → staging.customer_interactions
+  MERGE staging    → core.customer_interactions   (on record_id)
+COMMIT
+  │  only now:
+  ▼
+watermark := GREATEST(W, newest updated_at actually loaded)
+```
+Every run also writes a row to `ops.load_runs`: counts, watermark before/after, status, error.
+That's the run log Phase 7's monitoring reads.
+
+### The schema contract
+A contract is the written-down agreement of what the source sends. Ours is a pydantic model
+(`CustomerInteraction`), deliberately strict:
+- **Unknown fields are rejected** (`extra="forbid"`). A renamed column (`customer_phone` →
+  `phone_number`) shows up as "missing field + unexpected field", not as a silently
+  null phone number.
+- **Strict types.** `is_scam` must be the integer 0 or 1. Not `true` (Python treats `True == 1`,
+  so this needs an explicit check), not `"1"`.
+- **Timestamps must be in the v1 format** `YYYY-MM-DD HH:MM:SS`. They're converted to
+  timezone-aware UTC before loading, and the warehouse column is `TIMESTAMPTZ`, so there is
+  never any doubt which zone a time is in.
+- **Business rules:** IDs match their patterns, counts can't be negative, `channel` is one of
+  four values, `updated_at` can't be before `created_at`.
+
+Rejected rows go to the **quarantine** prefix *with the reason* and the original record, e.g.
+`updated_at: timestamp '2025-07-15T16:00:00Z' is not in format YYYY-MM-DD HH:MM:SS;
+customer_phone: Field required; phone_number: Extra inputs are not permitted`.
+Quarantine is written even when the run then fails, so the evidence is there when someone
+investigates.
+
+**Why fail the whole run above 5% instead of loading the good rows?** A few bad rows are noise.
+Loading the rest is fine, and they're kept for review. A *lot* of bad rows means something
+changed, and loading the 40% that happen to pass would give business teams numbers that look
+fine but are quietly wrong. A red run with a clear message is better.
+
+**Decision: pydantic, not pandera.** pydantic is already installed (FastAPI depends on it), it
+gives a readable reason per row, and it fits record-by-record JSON. pandera validates whole
+DataFrames and would add pandas to the load path for no benefit here.
+
+**Phase 4 only accepts schema v1, on purpose.** When v2 appears (Phase 8), the contract rejects
+it and the run fails. The fix is then an explicit *adapter* that maps v2 onto the contract,
+followed by reprocessing from S3. Making the contract quietly accept anything ISO-shaped would
+have hidden the real incident instead of catching it.
+
+> **Q: How do you stop bad source data reaching the warehouse?**
+> A schema contract checked before loading: strict types, required fields, no unknown fields,
+> business rules. Failing rows go to quarantine with the reason; if the failure rate passes a
+> threshold, the run fails loudly instead of loading a partial batch. The raw copy in S3 lets you
+> reprocess once the cause is fixed.
+
+### Watermark
+The watermark is the pipeline's bookmark: "everything with `updated_at` up to here is safely in
+the warehouse". It lives in `ops.pipeline_state`, one row per source. Each run asks the API for
+records changed since `watermark - lookback`.
+
+Three rules, each tested:
+1. **Advance only after the MERGE has committed.** It's a separate step after the load
+   transaction. `test_failed_merge_does_not_advance_watermark` makes the MERGE crash: the
+   watermark stays put, the staging rows roll back, and the run log says `failed`.
+2. **Advance to the newest `updated_at` actually loaded, never to "the end of the window".** If
+   the API returns nothing (an outage disguised as `200 OK []`), nothing was loaded, so the
+   watermark doesn't move. `test_empty_batch_leaves_watermark_alone` checks exactly the
+   silent-failure scenario. Deliberately breaking this rule (advance to window end) is caught by
+   that test.
+3. **Never move backwards** (`GREATEST(old, new)`), so reprocessing an old hour can't rewind it.
+
+**What if the watermark moves on a failed run?** Say the 14:00 run's extraction quietly gets
+nothing, but the code sets the watermark to 15:00 anyway. The 15:00 run then asks for "changed
+since 15:00 − 15 min". Everything updated between 14:00 and 14:45 is never requested again:
+**lost forever, with every task green.** That's incident #1. The safe direction is the opposite:
+if the watermark is *behind* (a crash between COMMIT and advancing it), the next run re-reads
+some rows and MERGE ignores the ones it already has. **A watermark that's behind costs a little
+work. A watermark that's ahead loses data.**
+
+Because each run starts from the watermark rather than from "its own hour", a run after an
+outage automatically catches up everything it missed.
+
+### Lookback window: catching late arrivals
+In real databases a row stamped `updated_at = 10:58` might only become **visible** at 11:04: a
+long transaction, a replica lagging behind, clock skew between app servers. If the 11:00 run
+already moved the watermark to 10:59:30, the next run asks for "since 10:59:30" and never sees
+the 10:58 row.
+
+So each run re-reads the last **15 minutes** before the watermark. To prove this matters, the mock
+CRM now makes ~1% of versions commit 1–10 minutes after their timestamp.
+`test_without_lookback_late_arrivals_are_lost_forever` runs 24 hours with no lookback: records go
+missing, and **every missing record is one of those late arrivals**. With the 15-minute lookback
+the result exactly matches a full rebuild.
+
+The cost of the lookback is re-reading rows we already have: over 48 real hourly runs, **24,928
+of 126,355 rows read (~20%)** were already loaded. That's why the MERGE must be idempotent.
+
+> **Q: Why re-read data you already loaded?**
+> Records can become visible after later-stamped ones (long transactions, replication lag,
+> clock skew). A lookback window re-reads the last few minutes so they aren't skipped. It's safe
+> because the load is an upsert keyed on the record ID: re-reading a row you already have changes
+> nothing.
+
+### MERGE (upsert) and idempotency
+**Idempotent** = running it twice gives the same result as running it once. The MERGE
+(`sql/warehouse/merge_customer_interactions.sql`) is built so that's true:
+1. **Dedupe the batch first:** if a `record_id` appears twice, keep the newest. A MERGE that
+   matches one target row from two source rows is an error in Postgres and Snowflake alike, and
+   on Snowflake there's no primary key to save you (below).
+2. **`WHEN NOT MATCHED` → INSERT** new records.
+3. **`WHEN MATCHED AND s.updated_at > t.updated_at` → UPDATE.** Only overwrite with something
+   *newer*. Re-running a batch changes nothing (`test_same_batch_twice_is_a_no_op`), and
+   replaying an old partition can't roll a record back
+   (`test_older_version_never_overwrites_newer`). Removing that guard makes 4 tests fail.
+
+**Why a staging table?** Bulk-load with `COPY` (far faster than row-by-row inserts), inspect it
+when something goes wrong, and make the MERGE one set-based statement. Staging + MERGE run in
+**one transaction**: the target never sees half a batch.
+
+Real numbers over 48 hourly runs (`docs/benchmarks.md`): **95,237 inserted, 6,190 updated**
+(records that changed after first load: customer reports, label corrections), **24,928
+unchanged** (lookback overlap).
+
+> **Q: How do you make a load idempotent?**
+> Write to a deterministic place and upsert on a stable key. Here: MERGE on `record_id`, dedupe
+> within the batch, and only update when the incoming version is newer. Re-running any hour, or
+> replaying old data, leaves the table unchanged.
+
+### Full reload, for comparison
+`make full-reload SINCE=… UNTIL=…` throws the target away and rebuilds it from the API in one
+transaction (streamed a day at a time into staging, then swapped). Measured on the real stack:
+
+| | rows | seconds |
+|---|---:|---:|
+| one hourly incremental run (median) | ~2,600 read | **0.27** |
+| full reload of the same 48 hours | 95,222 | 4.8 |
+| full reload of the whole 30-day history | 1,363,226 | **76.8** |
+
+Honest reading: for the *same* 48 hours, one full reload (4.8 s) is quicker than 48 separate
+incremental runs added up (13.1 s), because it makes fewer round trips. That isn't the
+comparison that matters, though. **Every hour**, incremental costs ~0.3 s and stays flat, while
+a full reload would cost ~77 s today and grow every hour as history grows. It also hammers the
+source API (1.36M rows per run vs ~2,600). Full reloads are still useful: they're simple and
+obviously correct, so they're handy for small tables, for recovery, and as a check on
+incremental logic. The tests use one as the reference answer, and the 48-hour comparison matched
+except for 15 records explained in `docs/benchmarks.md` (a newer version stamped after the
+cut-off).
+
+> **Q: Incremental or full reload?**
+> Full reload when the table is small or there's no reliable change timestamp: simple and
+> self-healing. Incremental when the data is large or the source is rate-limited: cost
+> proportional to change, not size, but it needs a watermark, a lookback and an idempotent
+> upsert to be correct.
+
+### Postgres vs Snowflake: what would change
+| Here (Postgres 16) | Snowflake |
+|---|---|
+| `PRIMARY KEY (record_id)` is enforced | PK constraints are **not enforced**. The MERGE's dedupe is the only thing keeping `record_id` unique, so it isn't optional |
+| `ROW_NUMBER()` in a subquery to dedupe | same, or shorter: `QUALIFY ROW_NUMBER() OVER (...) = 1` |
+| MERGE row counts computed just before (PG16 can't return them) | MERGE returns "rows inserted / rows updated" itself (so does PG17 with `RETURNING merge_action()`) |
+| `COPY ... FROM STDIN` from the Python process | `COPY INTO staging FROM @stage/...` reading the S3 files directly, often straight from the raw zone |
+| `TIMESTAMPTZ`, `now()` | `TIMESTAMP_TZ` (or `TIMESTAMP_NTZ` stored as UTC), `CURRENT_TIMESTAMP()` |
+| `TRUNCATE` + reinsert in a transaction for full reload | `INSERT OVERWRITE INTO ... SELECT ...` |
+| DDL is transactional | DDL auto-commits, so keep schema changes out of load transactions |
+
+### Simplifications noted
+- The staging table is wiped at the start of each run, which assumes one run at a time. Phase 6
+  enforces that with `max_active_runs=1`. With parallel runs you'd use a per-run staging table.
+- A batch is validated in memory. Fine for hourly batches of a few thousand rows; the full reload
+  streams a day at a time (peak ~270 MB for 1.36M rows).
+- If the source genuinely goes quiet, the watermark stops moving even though nothing is wrong.
+  That's the trade-off for rule 2, and the freshness alert (Phase 7) will notice. Real systems
+  sometimes ask the source for its own high-water mark to tell "quiet" from "broken".
+- `make load` with today's clock on hours that are days old shows "updated 0": the API only shows
+  current versions, so old hours run late already see each record's final version. The benchmark
+  drives the mock's clock so every run sees the API as it was 5 minutes after its hour.
