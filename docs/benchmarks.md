@@ -84,3 +84,20 @@ docker compose exec mock-crm python -m mock_crm.sqlite_contention
   collapse.
 - Fix: the API runs all SQLite reads on a single dedicated thread (`mock_crm/app.py`). Exact
   numbers vary between runs; the pattern is consistent.
+
+<!-- load:start -->
+## Incremental vs full reload (Phase 4)
+
+Measured 2026-12-03 with `make benchmark-load`: the full stack (mock API → S3 → contract → Postgres MERGE), random API failures off. Each hourly run sees the API as it was 5 minutes after its hour ended.
+
+| what | rows read from API | rows in target | seconds |
+|---|---:|---:|---:|
+| one hourly incremental run (median of 48) | 2,632 (avg) | – | 0.27 (p95 0.51) |
+| all 48 hourly runs (2026-12-01 06:00 → 2026-12-03 06:00 UTC) | 126,355 | 95,237 | 13.1 |
+| full reload, same 48 hours | 95,222 | 95,222 | 4.8 |
+| full reload, whole history (30 days) | 1,363,226 | 1,363,226 | 76.8 |
+
+Across the 48 incremental runs the MERGE inserted 95,237, updated 6,190 and left 24,928 unchanged (rows re-read by the 15-minute lookback that the target already had).
+
+Incremental result vs the full reload of the same span: 0 records only in the full reload, 15 only in the incremental table, 0 with a different version. Records only in the incremental table are the ones whose newer version was stamped in the 5 minutes between the cut-off and the run: at that moment the API no longer shows their old version and the new one is outside the window, so a one-off rebuild can't see them at all, while the incremental table keeps the old version until the next hourly run picks up the new one.
+<!-- load:end -->

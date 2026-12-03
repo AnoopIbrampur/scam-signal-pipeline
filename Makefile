@@ -1,4 +1,4 @@
-.PHONY: help up down clean ps logs test lint format land show demo-silent-failure demo-schema-drift benchmark
+.PHONY: help up down clean ps logs test lint format land show load reprocess full-reload state psql benchmark-load demo-silent-failure demo-schema-drift benchmark
 
 # Local-dev settings for commands run on the host (compose sets the same inside containers).
 export CRM_API_URL ?= http://localhost:8000
@@ -7,6 +7,7 @@ export AWS_ACCESS_KEY_ID ?= localdev
 export AWS_SECRET_ACCESS_KEY ?= localdev-secret
 export AWS_DEFAULT_REGION ?= us-east-1
 export RAW_BUCKET ?= raw
+export WAREHOUSE_DSN ?= postgresql://warehouse:warehouse@localhost:5434/warehouse
 export PYTHONPATH := .
 
 help:  ## List targets
@@ -52,6 +53,21 @@ land:  ## Extract + land raw: make land HOUR=2026-12-02T10:00Z [HOURS=24]
 show:  ## Print an hour's manifest: make show HOUR=2026-12-02T10:00Z
 	uv run python -m pipeline.cli show --hour $(HOUR)
 
+load:  ## Incremental run(s): make load HOUR=2026-12-02T00:00Z [HOURS=24]
+	uv run python -m pipeline.cli load --hour $(HOUR) --hours $(or $(HOURS),1)
+
+reprocess:  ## Re-validate + re-merge an hour from S3: make reprocess HOUR=...
+	uv run python -m pipeline.cli reprocess --hour $(HOUR)
+
+full-reload:  ## Rebuild target from the API: make full-reload SINCE=... UNTIL=...
+	uv run python -m pipeline.cli full-reload --since $(SINCE) --until $(UNTIL)
+
+state:  ## Show watermark and recent runs
+	uv run python -m pipeline.cli state
+
+psql:  ## Open a SQL shell on the warehouse
+	docker compose exec postgres psql -U warehouse -d warehouse
+
 demo-silent-failure:  ## Reproduce incident 1 (Phase 8)
 	@echo "Not built yet: arrives in Phase 8."
 
@@ -60,3 +76,6 @@ demo-schema-drift:  ## Reproduce incident 2 (Phase 8)
 
 benchmark:  ## Concurrency benchmark (needs `make up`); writes docs/benchmarks.md
 	uv run python scripts/benchmark_concurrency.py
+
+benchmark-load:  ## Incremental vs full reload benchmark (needs `make up`, ~2 min)
+	uv run python scripts/benchmark_load.py
