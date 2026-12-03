@@ -209,8 +209,9 @@ with DAG(
     def data_quality_checks(built: dict) -> dict:
         ctx = get_current_context()
         run_id = _run_id()
+        conn = wh.connect()
         results = t.data_quality_checks(
-            wh.connect(), run_id, _hour(), ctx["data_interval_end"], MAX_STALENESS
+            conn, run_id, _hour(), ctx["data_interval_end"], MAX_STALENESS
         )
         metrics.safe(metrics.push_dq, results)  # pushed BEFORE failing, so Grafana sees why
         if buggy_swallow_errors():
@@ -218,7 +219,11 @@ with DAG(
             log.warning("buggy mode: data-quality results recorded but not enforced")
         else:
             quality.enforce(results)  # raises on any error-severity check
-        started = ctx["dag_run"].start_date
+        # Duration from when extract started this load (ops.load_runs). Not dag_run.start_date:
+        # `airflow dags test` sets that to the logical date, which can be in the future.
+        started = conn.execute(
+            "SELECT started_at FROM ops.load_runs WHERE run_id = %s", (run_id,)
+        ).fetchone()[0]
         metrics.safe(metrics.push_success, (datetime.now(UTC) - started).total_seconds())
         return {r.check: r.passed for r in results}
 

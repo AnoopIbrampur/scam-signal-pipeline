@@ -33,7 +33,7 @@ demo-schema-drift: a reproduction on SYNTHETIC data (no real customers, no compa
 
 == H4: a normal hourly run, schema still v2, fix in place
    [PASS] H4 green on v2
-   CrmDagTaskFailed: resolved (t+25s)
+   CrmDagTaskFailed: resolved (t+15s)
    [PASS] CrmDagTaskFailed resolved after the successful run
 
 == Is the warehouse right? Compare every row with the API speaking v1
