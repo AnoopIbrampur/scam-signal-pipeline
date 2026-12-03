@@ -818,3 +818,150 @@ attributes, and history.
   system.
 - The fact keeps only each interaction's current version. Questions like "how often are labels
   corrected?" would need a separate history fact (or SCD2 on the fact).
+
+## Phase 6: the Airflow DAG
+
+**What I built:** `dags/crm_customers_hourly.py`, one DAG that runs every hour:
+
+```
+extract -> land_raw -> validate -> load_staging -> merge -> advance_watermark
+        -> build_star_schema -> data_quality_checks
+```
+
+Each task is ~5 lines that call a function in `pipeline/tasks.py`. That module has no Airflow
+imports, so it's tested with plain pytest, and `run_hour` (the CLI) calls the same functions in
+the same order. Airflow decides **when** and **how many times**; my code decides **what**.
+
+### What a DAG is
+A DAG (directed acyclic graph) is a list of tasks plus "this runs after that" arrows, with no
+loops. Airflow's scheduler creates a **DAG run** for every schedule slot (here: every hour) and
+runs each task as its own process. If a task fails it retries just that task, not the whole run.
+
+### Logical date vs wall clock (the key idea)
+Every run owns a **data interval**: the run for 10:00 owns `[10:00, 11:00)`. It's scheduled at
+11:00 (when that hour is over), but if it's retried at 15:00, or backfilled next week, it still
+loads 10:00. The tasks read `data_interval_start` and never call `now()` to decide what to load.
+That's what makes reruns safe: same hour in, same result out.
+
+Two gotchas I hit:
+- **Airflow 3's plain cron schedule gives runs no interval** (start = end). For an hourly batch you
+  need `CronDataIntervalTimetable`, which I set explicitly.
+- **A manually triggered run picks the last complete interval before it.** `airflow dags test ...
+  02:00` loaded the 01:00 hour. So "rerun 10:00" means *clear* the scheduled 10:00 run
+  (`make rerun-hour`), not trigger a new one.
+- Run IDs are named after when they were due: `scheduled__...T07:00` is the run for the 06:00 hour.
+
+### Catchup and backfills
+- **catchup=True:** if Airflow was down, or the start date is in the past, it creates a run for
+  every missed hour, oldest first. On first start mine created 5 runs (02:00–06:00) and ran them in
+  order, ~30 s each.
+- **Backfill** (`make backfill FROM=... TO=...`, i.e. `airflow backfill create`) re-runs a range on
+  purpose, e.g. after fixing a bug. **Clear** re-runs runs that already exist.
+- Because each hour's raw partition is replaced (not appended) and the load is a MERGE, running any
+  hour again gives the same tables. I checked: core has 1,364,307 rows and 1,364,307 distinct ids.
+
+### Why max_active_runs=1
+The watermark is shared state: "loaded everything up to X". If the 10:00 and 11:00 runs ran at
+the same time, 11:00 could finish first and move the watermark past 10:00's data, and the staging
+table (one shared table) would get both runs' rows. One run at a time, oldest first, keeps the
+watermark only ever moving forward. The cost: a slow hour delays the next one, which is why
+there's a `dagrun_timeout` (50 min) so a stuck run fails before the next hour is due.
+
+### Making each task safe to retry
+| task | if it runs twice |
+|---|---|
+| extract | writes new part files named with the try number; nothing live is touched |
+| land_raw | writes the manifest again; files it doesn't list are deleted |
+| validate | rewrites the quarantine partition for that hour |
+| load_staging | empties staging and fills it again, tagged with the run's id |
+| merge | refuses if staging holds another run's rows; the MERGE itself is idempotent |
+| advance_watermark | GREATEST(old, new): can't go backwards |
+
+- **Only small facts travel between tasks** (counts, timestamps, file names) through XCom, which is
+  stored in Airflow's metadata database. The 1,700 rows per hour go through S3 and staging, never
+  XCom. `load_staging` re-reads and re-validates the raw batch instead of receiving rows.
+- **One run id per (hour, DAG run)**, the same on every retry: a hash of Airflow's run id. So a
+  retry updates its `ops.load_runs` row instead of adding a new one (the insert became an upsert,
+  and it clears the old counts so a failed retry can't show a previous success's numbers).
+- **Clearing only `merge` on an old run** fails on purpose ("clear from load_staging downstream"),
+  because staging may hold a newer run's rows. There's a test for it.
+
+### Retries: only for things that can get better
+- Retries: 3, waits 1, 2, 4 min (exponential, max 10). For a down API or a busy database.
+- **Schema drift is not retried.** A batch that breaks the contract fails the same way every time;
+  retrying just delays the alert by 7 minutes. `validate` raises `AirflowFailException`, which
+  fails the task immediately. Tested: drift → validate failed once, downstream `upstream_failed`,
+  alert within seconds.
+- `extract` has a 20-minute `execution_timeout`, longer than the HTTP client's own retrying, so
+  Airflow never kills a task in the middle of a retry that might succeed.
+- Two layers of retry: tenacity retries one HTTP call (seconds); Airflow retries the whole task
+  (minutes). Tested with an outage: try 1 failed, I ended the outage, the retry succeeded.
+
+### Alerts
+- **on_failure_callback** runs when a task has failed for good: log line, a Pushgateway metric
+  (`crm_task_last_failure_timestamp_seconds`), mark the `ops.load_runs` row failed, and Slack if
+  `SLACK_WEBHOOK_URL` is set.
+- The callback is the one place that **swallows exceptions on purpose**. The incident I'm
+  reproducing was caused by swallowed errors, so that sounds backwards. The difference: here the
+  real failure has already been raised and recorded; if Pushgateway is down we lose a
+  notification, not data. A crashing callback would hide the real error.
+- **SLAs were removed in Airflow 3.** The replacement is a `DeadlineAlert`: "alert if a run hasn't
+  finished 45 minutes after it was queued". I proved it fires by setting it to 12 seconds: it
+  fired for all 5 catchup runs and pushed its metric. (`airflow dags test` in 3.3.2 crashes at the
+  end of a run that has a deadline; real scheduler runs are fine, so `make dag-test` turns the
+  deadline off.)
+
+### The basic freshness check, and its blind spot
+`data_quality_checks` fails if the watermark is more than 2 hours behind the run's
+`data_interval_end` (not "now", so a backfill of last Tuesday asks "was it fresh as of last
+Tuesday?"). It also checks the star fact has the same row count as core.
+**Blind spot:** it only runs when the DAG runs. If the scheduler dies, nothing fails and nothing
+alerts. That's why Phase 7 adds a freshness alert in Prometheus, which is outside Airflow.
+
+### Things I found while running it
+- **Re-extracting an hour returns the API's current view.** A day later, records that got a newer
+  version no longer show their old one, so the rerun's raw partition can be smaller (1,744 → 1,741
+  here). Core doesn't change because MERGE never lets an older version win. Tested.
+- **Handing off from a full reload:** my 30-day reload ended at 06:00 and set no watermark. I
+  started the DAG at 02:00, so the first runs overlapped the reload (all "unchanged") and the
+  06:00 hour picked up from there: no gap. If the start date were later than the reload, `make
+  init-watermark` sets the watermark to core's newest row so the first run starts from there.
+- **Airflow's constraints pin an older tenacity**, whose `wait_exponential_jitter` doesn't accept
+  `multiplier`. I rebuilt the backoff from two older, stable pieces.
+
+> **Q: What's the difference between the logical date and when a DAG run actually runs?**
+> The logical date (data interval start) is the slice of data the run is responsible for; the
+> run happens after that slice is over, and maybe much later on a retry or backfill. Tasks should
+> only use the interval, never the current time, so rerunning an hour always loads that hour.
+
+> **Q: How do you make an Airflow task idempotent?**
+> Write to a location derived from the interval and replace it rather than append (my S3 partition
+> plus manifest), load with MERGE on a key, never move a watermark backwards, and keep a stable run
+> id across retries so logs update rather than duplicate. Then retries, clears and backfills are
+> all just "run it again".
+
+> **Q: Why max_active_runs=1? Doesn't that make backfills slow?**
+> Because the runs share state (a watermark and a staging table). Running hours in parallel could
+> move the watermark past data that isn't loaded yet. Backfills are slower, yes; the fix if that
+> matters is to make each hour fully independent (no shared watermark, per-run staging tables).
+
+> **Q: Which failures should be retried?**
+> Transient ones (timeouts, 429, 503, a database restart). Not deterministic ones like bad data or
+> a bug: they fail the same way every time, so retrying only delays the alert. My DAG fails
+> schema-contract violations immediately.
+
+> **Q: Airflow vs an in-house orchestrator (cron + scripts, or a homegrown scheduler)?**
+> Cron runs a command on time and that's it. Everything this phase relied on, you'd have to build
+> yourself: per-task retries with backoff, catchup of missed hours, backfills over a range, "one
+> run at a time", timeouts, failure callbacks, a UI showing which hour failed at which step, and a
+> log per try. An in-house tool can be simpler and fit one team's needs exactly, with no
+> scheduler to run, but each of those features becomes code to maintain. Airflow's costs: another
+> service with its own database, a scheduler that can itself fail (hence monitoring from outside),
+> and DAG files that are parsed every ~30 s, so they must not do work at import time.
+
+### Simplifications noted
+- `standalone` mode runs the scheduler, API server and workers in one container with
+  LocalExecutor. Production would run them separately (often on Kubernetes or Celery workers).
+- The star is rebuilt in full every hour (~17 s). Fine here; at scale it would be incremental.
+- The DAG's start date comes from `.env`, written once by `make up` (3 hours back) so a fresh
+  clone's first catchup is short.
