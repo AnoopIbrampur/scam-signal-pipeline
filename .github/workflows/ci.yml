@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    services:
+      # The warehouse tests run against a real Postgres 16, like `make up`, on the same host port.
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5434:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-retries 20
+    env:
+      REQUIRE_POSTGRES: "1"   # tests/test_ci.py fails (not skips) if Postgres is unreachable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Create the warehouse role (docker/postgres-init.sql does this under compose)
+        run: |
+          PGPASSWORD=postgres psql -h localhost -p 5434 -U postgres \
+            -c "CREATE USER warehouse WITH PASSWORD 'warehouse'" \
+            -c "CREATE DATABASE warehouse OWNER warehouse"
+      - run: uv sync --locked
+      - name: Lint
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+      - name: DAG file compiles
+        run: uv run python -m py_compile dags/*.py
+      - name: Tests
+        run: uv run pytest -q -rs
+
+  alert-rules:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: promtool check + unit tests for the Prometheus rules
+        run: make test-alerts
+
+  compose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: docker-compose.yml is valid
+        run: CRM_DAG_START_DATE=2026-01-01T00:00:00+00:00 docker compose config -q
