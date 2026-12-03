@@ -40,6 +40,7 @@ def test_load_metrics_go_to_their_own_group(gateway):
         updated=5,
         api_errors=3,
         watermark_ts=1_800_000_000.0,
+        newest_record_ts=1_700_000_000.0,
         consecutive_empty=0,
     )
     ((path, body),) = gateway
@@ -47,6 +48,7 @@ def test_load_metrics_go_to_their_own_group(gateway):
     assert "crm_run_quarantine_ratio 0.1" in body
     assert "crm_watermark_timestamp_seconds 1.8e+09" in body
     assert "crm_consecutive_empty_runs 0.0" in body
+    assert "crm_newest_record_timestamp_seconds 1.7e+09" in body
 
 
 def test_dq_metrics_are_labelled_per_check(gateway):

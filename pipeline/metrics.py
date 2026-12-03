@@ -63,11 +63,16 @@ def push_load(
     updated: int,
     api_errors: int,
     watermark_ts: float | None,
+    newest_record_ts: float | None,
     consecutive_empty: int,
 ) -> None:
-    """After the load. `watermark_ts` must be the stored watermark (after GREATEST), never
-    this run's max updated_at: a backfill of an old hour would otherwise push an old value
-    and trip the freshness alert for no reason."""
+    """After the load.
+
+    newest_record_ts is MAX(updated_at) in core: what consumers actually have. The freshness
+    alert uses this, NOT the watermark. The watermark is the pipeline's own claim about how far
+    it got, and incident 1 was exactly a watermark that moved while no data arrived.
+    watermark_ts is still pushed (read back after GREATEST) for the "bookkeeping" panel.
+    """
     gauges = {
         "crm_run_logical_hour_timestamp_seconds": ("Hour the latest load covered", logical_hour_ts),
         "crm_run_rows_extracted": ("Records read from the API by the latest run", extracted),
@@ -85,6 +90,11 @@ def push_load(
             consecutive_empty,
         ),
     }
+    if newest_record_ts is not None:
+        gauges["crm_newest_record_timestamp_seconds"] = (
+            "Newest updated_at actually present in core: freshness of the DATA",
+            newest_record_ts,
+        )
     if watermark_ts is not None:
         gauges["crm_watermark_timestamp_seconds"] = (
             "Newest updated_at loaded into core (the stored watermark)",

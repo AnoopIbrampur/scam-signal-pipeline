@@ -1042,20 +1042,29 @@ Two traps:
 ### Missing data never fires an alert
 An alert rule is a query; if the metric doesn't exist the query returns nothing and the alert is
 silent. That's the silent-failure pattern again, inside monitoring. So the key inputs have "is it
-missing?" rules: `CrmWatermarkMetricMissing` (`absent(...)` for 10 min) and
-`CrmSourceUnreachable` (`up == 0`). After I restarted the Pushgateway (before adding
-persistence), `CrmWatermarkMetricMissing` went to pending within a minute, as designed.
+missing?" rules: `CrmFreshnessMetricMissing` (`absent(...)` for 10 min; called
+`CrmWatermarkMetricMissing` until Phase 8) and `CrmSourceUnreachable` (`up == 0`). After I
+restarted the Pushgateway (before adding persistence), the absent rule went to pending within a
+minute, as designed.
 
 ### Freshness is measured against the source's clock
-`CrmWatermarkLagHigh`: `crm:watermark_lag_seconds` (a recording rule: source "now" minus the watermark) > 2 h for 1 min. The recording rule gives the lag a name that the alert and both dashboard panels share.
+`CrmDataFreshnessLagHigh`: `crm:data_lag_seconds` (a recording rule: source "now" minus the
+newest `updated_at` actually in `core`) > 2 h for 1 min. The recording rule gives the lag a name
+that the alert and the dashboard panels share.
+- **Correction made in Phase 8:** in Phase 7 this alert was `CrmWatermarkLagHigh`, based on the
+  *watermark*. Building the silent-failure demo showed why that's wrong: in incident 1 the
+  buggy code advanced the watermark while no data arrived, so a watermark-based alert stays
+  quiet in exactly the incident it exists for. The watermark is the pipeline's claim about its
+  own progress; freshness has to be measured on the data. The watermark lag is still on the
+  dashboard, next to the data lag: when the two lines split apart, the pipeline is lying.
 - **What "source now" is:** the mock CRM exposes its clock as `crm_source_now_timestamp_seconds`.
   In wall-clock mode that's real time, so a dead scheduler is still caught: nothing pushes, the
   clock keeps moving, the lag grows.
 - **Why not `time()`:** production would use `time()`. The source clock lets the incident demo
   fast-forward 3 hours instead of waiting 3.
-- **The watermark gauge is read back from `ops.pipeline_state`** after the GREATEST update, never
-  taken from the run's own max. Otherwise a backfill of an old hour would push an old value and
-  page someone for nothing.
+- **Both gauges are read back from the warehouse** (`MAX(updated_at)` of core, and the watermark
+  from `ops.pipeline_state` after the GREATEST update), never taken from the run's own max.
+  Otherwise a backfill of an old hour would push an old value and page someone for nothing.
 
 ### "Did it run?" in Prometheus
 `CrmDagTaskFailed` fires when the newest task failure is more recent than the last fully
@@ -1079,7 +1088,7 @@ The run id joins a log line to `ops.load_runs`, the S3 manifest and the metrics.
 | schema drift on a rerun | `validate` failed → `CrmDagTaskFailed` firing ~20 s later |
 | API returns empty 200s for 2 hours | both runs **green**; DQ warning on the first, `CrmZeroRowsTwoRuns` on the second; watermark unchanged |
 | outage off, rerun both hours | data back, alerts resolved |
-| source clock +3 h | `CrmWatermarkLagHigh` pending in ~20 s, firing after its 1-minute `for` |
+| source clock +3 h | freshness alert (then `CrmWatermarkLagHigh`) pending in ~20 s, firing after its 1-minute `for` |
 
 Screenshots: `docs/images/grafana-*.jpg`. During the empty-200 hours the dashboard's **"API
 errors" panel showed 0**. The API answered 200 with empty pages, so no error metric moves. Only

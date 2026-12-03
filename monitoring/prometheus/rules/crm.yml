@@ -8,30 +8,35 @@ groups:
   # Recording rule: compute the lag once, as a named metric the alert and dashboard both use.
   - name: crm_pipeline_recording
     rules:
+      # How stale the DATA is: source "now" minus the newest record actually in core.
+      - record: crm:data_lag_seconds
+        expr: max(crm_source_now_timestamp_seconds) - max(crm_newest_record_timestamp_seconds)
+      # How far the pipeline CLAIMS to be (its watermark). Shown on the dashboard, never alerted
+      # on: in incident 1 this number looked fine while no data arrived.
       - record: crm:watermark_lag_seconds
         expr: max(crm_source_now_timestamp_seconds) - max(crm_watermark_timestamp_seconds)
 
   - name: crm_pipeline
     rules:
-      # Freshness: how far the warehouse is behind the SOURCE's clock. In wall-clock mode the
-      # source clock is real time, so this also catches a dead scheduler (nothing pushes, the
-      # source clock keeps moving). Production would use time() instead of the source clock;
-      # here the mock's simulated clock lets the incident demo fast-forward hours.
-      - alert: CrmWatermarkLagHigh
-        expr: crm:watermark_lag_seconds > 7200
+      # Freshness: newest record in the warehouse vs the SOURCE's clock. Based on the data, not
+      # the watermark (see crm:data_lag_seconds). In wall-clock mode the source clock is real
+      # time, so this also catches a dead scheduler (nothing pushes, the clock keeps moving).
+      # Production would use time(); the mock's clock lets the incident demo fast-forward.
+      - alert: CrmDataFreshnessLagHigh
+        expr: crm:data_lag_seconds > 7200
         for: 1m
         labels:
           severity: page
         annotations:
-          summary: CRM data in the warehouse is more than 2 hours behind the source
+          summary: The newest CRM record in the warehouse is more than 2 hours behind the source
 
-      - alert: CrmWatermarkMetricMissing
-        expr: absent(crm_watermark_timestamp_seconds)
+      - alert: CrmFreshnessMetricMissing
+        expr: absent(crm_newest_record_timestamp_seconds)
         for: 10m
         labels:
           severity: page
         annotations:
-          summary: No load has reported a watermark (pipeline never ran, or metrics were lost)
+          summary: No load has reported data freshness (pipeline never ran, or metrics were lost)
 
       - alert: CrmSourceUnreachable
         expr: up{job="mock_crm"} == 0

@@ -182,6 +182,9 @@ with DAG(
             watermark_after=parse_utc(wm["watermark_after"]) if wm["watermark_after"] else None,
         )
         stored = wh.get_watermark(conn)  # after GREATEST: never an old hour's value
+        newest = conn.execute("SELECT MAX(updated_at) FROM core.customer_interactions").fetchone()[
+            0
+        ]
         metrics.safe(
             metrics.push_load,
             logical_hour_ts=_hour().timestamp(),
@@ -192,6 +195,7 @@ with DAG(
             updated=merged["updated"],
             api_errors=landed["api_errors"],
             watermark_ts=stored.timestamp() if stored else None,
+            newest_record_ts=newest.timestamp() if newest else None,
             consecutive_empty=quality.consecutive_empty_runs(conn),
         )
         return wm

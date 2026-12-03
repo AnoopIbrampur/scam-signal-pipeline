@@ -109,8 +109,8 @@ scraped at `/metrics`. Alert rules live in `monitoring/prometheus/rules/crm.yml`
 
 | alert | fires when |
 |---|---|
-| CrmWatermarkLagHigh | warehouse more than 2 h behind the source's clock |
-| CrmWatermarkMetricMissing / CrmSourceUnreachable | the inputs to freshness are missing |
+| CrmDataFreshnessLagHigh | newest record in the warehouse more than 2 h behind the source's clock |
+| CrmFreshnessMetricMissing / CrmSourceUnreachable | the inputs to freshness are missing |
 | CrmZeroRowsTwoRuns | the last 2 hourly runs loaded zero rows |
 | CrmQuarantineRateHigh | more than 1% of a run's records failed the contract |
 | CrmDagTaskFailed | a task failed for good and no run has succeeded since |

@@ -5,60 +5,60 @@ rule_files:
 evaluation_interval: 15s
 
 tests:
-  # Source clock moves 60 s per minute; the watermark is stuck. Lag passes 2 h at minute 120,
+  # Source clock moves 60 s per minute; the newest record is stuck. Lag passes 2 h at minute 120,
   # pending from then, firing one minute later.
   - interval: 1m
     input_series:
       - series: crm_source_now_timestamp_seconds{job="mock_crm",instance="mock-crm:8000"}
         values: 1000+60x200
-      - series: crm_watermark_timestamp_seconds{job="crm_pipeline",kind="load"}
+      - series: crm_newest_record_timestamp_seconds{job="crm_pipeline",kind="load"}
         values: 1000x200
     promql_expr_test:
-      - expr: crm:watermark_lag_seconds
+      - expr: crm:data_lag_seconds
         eval_time: 10m
         exp_samples:
-          - labels: crm:watermark_lag_seconds
+          - labels: crm:data_lag_seconds
             value: 600
     alert_rule_test:
       - eval_time: 100m
-        alertname: CrmWatermarkLagHigh
+        alertname: CrmDataFreshnessLagHigh
         exp_alerts: []
       - eval_time: 125m
-        alertname: CrmWatermarkLagHigh
+        alertname: CrmDataFreshnessLagHigh
         exp_alerts:
           - exp_labels:
               severity: page
             exp_annotations:
-              summary: CRM data in the warehouse is more than 2 hours behind the source
+              summary: The newest CRM record in the warehouse is more than 2 hours behind the source
 
-  # Healthy: the watermark keeps up with the source. Never fires.
+  # Healthy: the data keeps up with the source. Never fires.
   - interval: 1m
     input_series:
       - series: crm_source_now_timestamp_seconds{job="mock_crm",instance="mock-crm:8000"}
         values: 1000+60x200
-      - series: crm_watermark_timestamp_seconds{job="crm_pipeline",kind="load"}
+      - series: crm_newest_record_timestamp_seconds{job="crm_pipeline",kind="load"}
         values: 400+60x200
     alert_rule_test:
       - eval_time: 190m
-        alertname: CrmWatermarkLagHigh
+        alertname: CrmDataFreshnessLagHigh
         exp_alerts: []
 
-  # The watermark metric vanished (e.g. Pushgateway lost its state): fires after 10 minutes.
+  # The freshness metric vanished (e.g. Pushgateway lost its state): fires after 10 minutes.
   - interval: 1m
     input_series:
       - series: up{job="mock_crm",instance="mock-crm:8000"}
         values: 1x30
     alert_rule_test:
       - eval_time: 5m
-        alertname: CrmWatermarkMetricMissing
+        alertname: CrmFreshnessMetricMissing
         exp_alerts: []
       - eval_time: 15m
-        alertname: CrmWatermarkMetricMissing
+        alertname: CrmFreshnessMetricMissing
         exp_alerts:
           - exp_labels:
               severity: page
             exp_annotations:
-              summary: No load has reported a watermark (pipeline never ran, or metrics were lost)
+              summary: No load has reported data freshness (pipeline never ran, or metrics were lost)
 
   - interval: 1m
     input_series:
@@ -168,3 +168,28 @@ tests:
               check: volume_nonzero
             exp_annotations:
               summary: A warning-level data-quality check failed on the latest run
+
+  # Incident 1 exactly: the watermark keeps moving (the buggy code advances it) while the
+  # newest record is stuck. The freshness alert must still fire.
+  - interval: 1m
+    input_series:
+      - series: crm_source_now_timestamp_seconds{job="mock_crm",instance="mock-crm:8000"}
+        values: 1000+60x200
+      - series: crm_watermark_timestamp_seconds{job="crm_pipeline",kind="load"}
+        values: 1000+60x200
+      - series: crm_newest_record_timestamp_seconds{job="crm_pipeline",kind="load"}
+        values: 1000x200
+    promql_expr_test:
+      - expr: crm:watermark_lag_seconds
+        eval_time: 125m
+        exp_samples:
+          - labels: crm:watermark_lag_seconds
+            value: 0
+    alert_rule_test:
+      - eval_time: 125m
+        alertname: CrmDataFreshnessLagHigh
+        exp_alerts:
+          - exp_labels:
+              severity: page
+            exp_annotations:
+              summary: The newest CRM record in the warehouse is more than 2 hours behind the source

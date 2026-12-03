@@ -19,8 +19,8 @@
     {
       "id": 1,
       "type": "stat",
-      "title": "Freshness lag",
-      "description": "Source clock minus the warehouse watermark. Alert: > 2 h (CrmWatermarkLagHigh).",
+      "title": "Data freshness lag",
+      "description": "Source clock minus the newest record in core. Alert: > 2 h (CrmDataFreshnessLagHigh).",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -37,7 +37,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "crm:watermark_lag_seconds",
+          "expr": "crm:data_lag_seconds",
           "legendFormat": "",
           "instant": true,
           "range": false,
@@ -651,7 +651,7 @@
     {
       "id": 9,
       "type": "timeseries",
-      "title": "Freshness lag over time",
+      "title": "Freshness: data lag vs watermark lag",
       "description": "",
       "datasource": {
         "type": "prometheus",
@@ -669,12 +669,24 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "crm:watermark_lag_seconds",
-          "legendFormat": "lag",
+          "expr": "crm:data_lag_seconds",
+          "legendFormat": "data lag (newest record)",
           "instant": false,
           "range": true,
           "format": "time_series",
           "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "crm:watermark_lag_seconds",
+          "legendFormat": "watermark lag (pipeline's claim)",
+          "instant": false,
+          "range": true,
+          "format": "time_series",
+          "refId": "B"
         }
       ],
       "fieldConfig": {
