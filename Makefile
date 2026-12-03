@@ -1,4 +1,4 @@
-.PHONY: help up down clean ps logs test lint format land show load reprocess full-reload state psql star benchmark-load benchmark-queries backfill-first-seen train-model \
+.PHONY: help up down clean ps logs test lint format land show load reprocess full-reload state psql star benchmark-load benchmark-queries backfill-first-seen train-model load-history \
 	demo-silent-failure demo-schema-drift benchmark dag-check dag-test init-watermark unpause pause runs rerun-hour backfill test-alerts
 
 # Local-dev settings for commands run on the host (compose sets the same inside containers).
@@ -60,6 +60,13 @@ load:  ## Incremental run(s): make load HOUR=2026-12-02T00:00Z [HOURS=24]
 
 reprocess:  ## Re-validate + re-merge an hour from S3: make reprocess HOUR=...
 	uv run python -m pipeline.cli reprocess --hour $(HOUR)
+
+load-history:  ## Full reload of the mock's whole timeline up to now (fresh clone: run first)
+	@SINCE=$$(curl -s $(CRM_API_URL)/admin/state | python3 -c \
+		'import sys, json; print(json.load(sys.stdin)["dataset"]["timeline_start"].replace(" ", "T") + "Z")'); \
+	UNTIL=$$(date -u +%Y-%m-%dT%H:00Z); \
+	echo "full reload $$SINCE .. $$UNTIL"; \
+	uv run python -m pipeline.cli full-reload --since $$SINCE --until $$UNTIL
 
 full-reload:  ## Rebuild target from the API: make full-reload SINCE=... UNTIL=...
 	uv run python -m pipeline.cli full-reload --since $(SINCE) --until $(UNTIL)

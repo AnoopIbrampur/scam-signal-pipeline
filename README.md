@@ -1,17 +1,64 @@
 # scam-signal-pipeline
 
+[![CI](https://github.com/AnoopIbrampur/scam-signal-pipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/AnoopIbrampur/scam-signal-pipeline/actions/workflows/ci.yml)
+
 > **Synthetic data only.** This is a from-scratch learning rebuild of a pipeline architecture
 > I worked on during my summer 2025 data-engineering internship at UnifyCX. It contains none of
 > UnifyCX's code or data, and isn't affiliated with or endorsed by UnifyCX. Every record here
 > is generated.
 
-An hourly pipeline that pulls customer-interaction records from a CRM REST API, lands them raw
-in S3, validates them against a schema contract, loads them incrementally into a warehouse
-(watermark + MERGE), models them as a star schema, and monitors freshness and quality. The
-records feed a scam/spam classifier.
+An hourly pipeline for about 2 million customer-interaction records used for scam detection:
+- pulls them from a CRM REST API and lands them raw in S3;
+- validates them against a schema contract;
+- loads them incrementally into a warehouse (watermark + MERGE, so reruns never duplicate);
+- models them as a star schema;
+- monitors freshness and quality from outside the scheduler;
+- trains a scam classifier on point-in-time features.
 
-**Status:** Phase 9 (mock CRM API → async extractor → S3 raw zone → schema contract → watermark + MERGE into Postgres → star schema, scheduled hourly by an Airflow DAG, with data-quality checks, Prometheus alerts and a Grafana dashboard; both incidents reproduced with self-checking demos; a scam classifier trained on point-in-time features). Later phases fill in each stage. `LEARNING.md` explains every
-piece as it is built.
+The two production incidents I fixed during the internship (a green DAG with stale data, and an
+unannounced timestamp-format change) are reproduced here, buggy and fixed, by self-checking demos.
+
+Everything runs locally and free with `docker compose`. Each stand-in is named in the
+[services table](#quickstart): Postgres for Snowflake, SeaweedFS for S3, a FastAPI mock for the
+CRM. [`LEARNING.md`](LEARNING.md) explains every piece in plain English, with the interview
+question it answers. [`docs/interview-notes.md`](docs/interview-notes.md) is the short version.
+
+```mermaid
+flowchart LR
+    CRM["Mock CRM API<br/>(FastAPI + SQLite, 2M synthetic records,<br/>rate limits, outages, schema v2)"]
+    subgraph AF["Airflow: crm_customers_hourly (hourly, retries, catchup)"]
+        direction LR
+        X[extract<br/>async, backoff] --> L[land_raw<br/>manifest = commit] --> V[validate<br/>schema contract]
+        V --> S[load_staging] --> M[MERGE<br/>on record_id] --> W[advance<br/>watermark]
+        W --> ST[build star<br/>atomic swap] --> DQ[data-quality<br/>checks]
+    end
+    CRM -->|"updated_since window<br/>watermark - 15 min"| X
+    L --> S3[("S3 raw zone<br/>dt=/hour= partitions")]
+    V -.->|rejects| Q[("S3 quarantine")]
+    S3 -.->|reprocess, no API calls| V
+    M --> CORE[("core: current state")]
+    M --> FS[("core: first seen<br/>point-in-time")]
+    ST --> STAR[("star schema<br/>fact + SCD2 customer")]
+    STAR --> BI["business queries<br/>sql/examples"]
+    STAR --> ML["scam classifier<br/>LightGBM"]
+    FS --> ML
+    AF -->|push metrics| PG[Pushgateway]
+    CRM -->|"/metrics"| PR[Prometheus<br/>alert rules]
+    PG --> PR --> GF[Grafana]
+```
+
+## Headline results
+
+Every number comes from a script in this repo, and its output is committed next to it.
+
+| what | result | source |
+|---|---|---|
+| one hourly incremental run vs reloading 30 days | 0.27 s (median) vs 76.8 s | [docs/benchmarks.md](docs/benchmarks.md) |
+| star schema vs flat table, 5 business questions | 3.5–4.8x faster, identical answers | [docs/benchmarks.md](docs/benchmarks.md) |
+| async extraction at 100 ms API latency | 5.8x faster than sequential | [docs/benchmarks.md](docs/benchmarks.md) |
+| silent failure, buggy vs fixed code, same 3-hour outage | 53% of records lost vs 0 lost; freshness alert in 75 s | [incident 1](docs/incidents/01-silent-failure.md) |
+| schema drift recovery | 0 bad rows loaded; reprocessed from S3 with 0 API calls; 0 duplicates | [incident 2](docs/incidents/02-schema-drift.md) |
+| scam classifier (test set, 3.0% scams) | LightGBM PR-AUC 0.493 vs logistic regression 0.381 | [docs/model.md](docs/model.md) |
 
 ## Quickstart
 
@@ -23,6 +70,15 @@ cd scam-signal-pipeline
 make up      # build + start everything, waits until healthy
 make test    # run tests
 make down    # stop (make clean also deletes data)
+```
+
+A tour, in order (each step is explained further down):
+
+```bash
+make load-history                                                   # load the history (~80 s)
+make init-watermark && make star && make unpause                    # hand off to the hourly DAG
+make demo-silent-failure && make demo-schema-drift                  # the two incidents (~8 min)
+make backfill-first-seen && make train-model                        # the classifier (~2 min)
 ```
 
 | Service | URL | Stands in for |
@@ -149,7 +205,7 @@ The top-2% review queue catches 34% of scams, and 60% of what it flags is a scam
 
 ## The two incidents, reproduced
 
-Reproductions on synthetic data, not the original company's code or data. Each demo runs real
+Reproductions on synthetic data, not UnifyCX's code or data. Each demo runs real
 Airflow runs against a sandbox warehouse (`warehouse_demo`, bucket `raw-demo`), checks its own
 results, exits non-zero if any check fails, and proves the main warehouse wasn't touched.
 
