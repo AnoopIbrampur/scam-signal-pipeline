@@ -1,9 +1,11 @@
 # Postmortem 02: the CRM changed its timestamp format without telling anyone
 
 > **This is a reproduction on synthetic data.** The original incident happened in a pipeline I
-> worked on during a 2025 internship at a customer-service company. What I know of it: the CRM
-> API's timestamps changed from `2025-07-15 14:30:00` to `2025-07-15T14:30:00Z`. I don't have the
-> company's code, data or logs. Everything else here is this repo's synthetic CRM and pipeline.
+> worked on during my summer 2025 internship at UnifyCX. What I know of it, from memory: the CRM
+> API's timestamps changed from `2025-07-15 14:30:00` to `2025-07-15T14:30:00Z`, which broke
+> parsing and the watermark logic; the fix was to normalize timestamps, add a schema check
+> before loading so it failed loudly, and reprocess the batch from S3. I don't have UnifyCX's
+> code, data or logs, and this repo isn't affiliated with UnifyCX. Everything else here is this repo's synthetic CRM and pipeline.
 > Every number comes from `make demo-schema-drift`; the full output of the run quoted here is in
 > [`02-schema-drift-demo-output.txt`](02-schema-drift-demo-output.txt).
 

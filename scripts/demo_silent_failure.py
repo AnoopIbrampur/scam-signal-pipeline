@@ -1,6 +1,6 @@
 """Incident 1, reproduced: the DAG was green, the data was stale.
 
-A REPRODUCTION ON SYNTHETIC DATA. Not the company's code: a deliberately buggy mode of this
+A REPRODUCTION ON SYNTHETIC DATA. Not UnifyCX's code: a deliberately buggy mode of this
 repo's extract (BUGGY_SWALLOW_ERRORS=1) that does what the original did.
 
 The same five hours are played twice, against a sandbox warehouse (see demo_common.py):

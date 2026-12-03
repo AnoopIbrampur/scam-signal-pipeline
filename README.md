@@ -1,8 +1,9 @@
-# crm-pipeline
+# scam-signal-pipeline
 
 > **Synthetic data only.** This is a from-scratch learning rebuild of a pipeline architecture
-> I worked on during a 2025 data-engineering internship at a customer-service company. It
-> contains none of that company's code or data. Every record here is generated.
+> I worked on during my summer 2025 data-engineering internship at UnifyCX. It contains none of
+> UnifyCX's code or data, and isn't affiliated with or endorsed by UnifyCX. Every record here
+> is generated.
 
 An hourly pipeline that pulls customer-interaction records from a CRM REST API, lands them raw
 in S3, validates them against a schema contract, loads them incrementally into a warehouse

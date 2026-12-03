@@ -1,7 +1,9 @@
 # LEARNING.md
 
 Plain-English notes on every piece of this pipeline: what it is, why it's there, and the
-interview question it answers. All data in this repo is synthetic.
+interview question it answers. All data in this repo is synthetic. The architecture rebuilds
+what I worked on during my summer 2025 internship at UnifyCX; none of UnifyCX's code or data is
+here, and the repo isn't affiliated with UnifyCX.
 
 ---
 
@@ -1142,7 +1144,7 @@ copy; the test failed as it should.
 - Postmortems: `docs/incidents/01-silent-failure.md`, `docs/incidents/02-schema-drift.md`, each
   with the full demo output next to it.
 
-Both are **reproductions on synthetic data**. I don't have the company's code or data; I know
+Both are **reproductions on synthetic data**. I don't have UnifyCX's code or data; I know
 the shape of each incident and rebuilt that shape here.
 
 ### Reproducing a bug on purpose

@@ -1,9 +1,9 @@
 # Postmortem 01: green DAG, stale data
 
 > **This is a reproduction on synthetic data.** The original incident happened in a pipeline I
-> worked on during a 2025 internship at a customer-service company. I don't have that company's
-> code, data, logs or timeline. What follows is the incident's *shape*, which I remember, rebuilt
-> on this repo's synthetic CRM. Every number below comes from `make demo-silent-failure`; the full
+> worked on during my summer 2025 internship at UnifyCX. I don't have UnifyCX's code, data, logs
+> or timeline, and this repo isn't affiliated with UnifyCX. What follows is the incident's
+> *shape*, which I remember, rebuilt on this repo's synthetic CRM. Every number below comes from `make demo-silent-failure`; the full
 > output of the run quoted here is in
 > [`01-silent-failure-demo-output.txt`](01-silent-failure-demo-output.txt). Exact counts change a
 > little between runs, because the demo uses the next few hours of the synthetic timeline.
@@ -35,8 +35,11 @@ outage. The outage hours were never loaded and nothing alerted.
 
 ## Detection
 
-- **Original:** the DAG was green, so Airflow had nothing to say, and there was no freshness
-  check on the data itself. (This reproduction doesn't model how it was first noticed.)
+- **Original (UnifyCX, from memory):** the extraction code caught an API error and only logged
+  it, so the task "succeeded" and the DAG stayed green; there was no freshness check on the data
+  itself. The fix there: fail the task on errors, retries plus alerts, a freshness check, and
+  only advance the watermark after a successful load. This repo rebuilds each of those. (This
+  reproduction doesn't model how the original was first noticed.)
 - **Reproduction with today's monitoring, buggy code:**
   - `CrmDataFreshnessLagHigh` (newest record in the warehouse vs the source's clock, more than
     2 hours) fired 75 s after the third empty run.
