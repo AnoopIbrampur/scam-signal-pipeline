@@ -1293,7 +1293,7 @@ the warehouse ever received.
   version. Four tests pin this, including that order.
 - **History, mock only:** a real API can't serve the past, so in production this table starts
   the day it ships. The mock's simulated clock can, so `make backfill-first-seen` replays all
-  720 hours. Its self-checks: 100% coverage; for records never updated, first-seen length equals
+  731 hours. Its self-checks: 100% coverage; for records never updated, first-seen length equals
   core's (1,223,491 of 1,223,491); 99.76% of captured versions are the true first version. The
   rest were updated within 5 minutes, before an hourly run could have seen them, which is also
   what production scoring would have seen.
