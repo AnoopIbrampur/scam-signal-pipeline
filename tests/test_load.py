@@ -15,7 +15,8 @@ from mock_crm.generate import generate
 from pipeline import warehouse as wh
 from pipeline.contract import ContractViolation
 from pipeline.extract import CrmClient
-from pipeline.incremental import RunConfig, extraction_window, full_reload, run_hour
+from pipeline.incremental import QUARANTINE, RunConfig, extraction_window, full_reload, run_hour
+from pipeline.land import read_batch, read_manifest
 from pipeline.storage import MemoryStore
 
 ADMIN_DSN = os.getenv("TEST_PG_ADMIN_DSN", "postgresql://postgres:postgres@localhost:5434/postgres")
@@ -209,6 +210,8 @@ def test_schema_drift_fails_loudly_and_loads_nothing(conn, api):
     assert len(target(conn)) == rows_before
     quarantined = [k for k in store.list("quarantine/") if k.endswith(".jsonl.gz")]
     assert quarantined  # the evidence is saved
+    q = read_manifest(store, DAY_START + timedelta(hours=1), source=QUARANTINE)
+    assert set(q["schema_versions"]) == {"2"}  # describes the original records, all v2
 
 
 # ------------------------------------------------------------------ end to end
@@ -219,10 +222,20 @@ def test_rerunning_an_hour_changes_nothing(conn, api):
     at(api, DAY_START + timedelta(hours=3))
     for h in range(3):
         run_hour(DAY_START + timedelta(hours=h), store=store, conn=conn, client=client(api))
+    hour1 = DAY_START + timedelta(hours=1)
+    before_manifest, before_records = read_batch(store, hour1)
     before = target(conn)
-    s = run_hour(DAY_START + timedelta(hours=1), store=store, conn=conn, client=client(api))
+
+    s = run_hour(hour1, store=store, conn=conn, client=client(api))  # watermark is past hour 1
+
+    after_manifest, after_records = read_batch(store, hour1)
     assert target(conn) == before
     assert s.counts.inserted == 0 and s.counts.updated == 0
+    # the rerun re-fetched the SAME window, so the raw partition still holds the same data
+    assert after_manifest["window_start"] == before_manifest["window_start"]
+    assert after_manifest["window_end"] == before_manifest["window_end"]
+    assert len(after_records) == len(before_records) > 0
+    assert s.counts.unchanged == len(before_records)
 
 
 SNAPSHOT_COLS = (

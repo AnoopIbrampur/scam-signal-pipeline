@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 
@@ -21,7 +22,7 @@ import psycopg
 from pipeline import warehouse as wh
 from pipeline.contract import check_quarantine_rate, validate_records
 from pipeline.extract import CrmClient
-from pipeline.land import land_batch, new_run_id, read_batch
+from pipeline.land import NoBatchError, land_batch, new_run_id, read_batch, read_manifest
 from pipeline.storage import ObjectStore
 from pipeline.timeutil import floor_hour
 
@@ -34,6 +35,14 @@ class RunConfig:
     lookback: timedelta = timedelta(minutes=15)  # re-read this much before the watermark
     max_quarantine_rate: float = 0.05  # fail the run if more than 5% of rows break the contract
     extract_window: timedelta = timedelta(hours=1)  # unit of concurrency when catching up
+
+    @classmethod
+    def from_env(cls) -> RunConfig:
+        """LOOKBACK_MINUTES and MAX_QUARANTINE_RATE override the defaults (Airflow sets them)."""
+        return cls(
+            lookback=timedelta(minutes=float(os.getenv("LOOKBACK_MINUTES", "15"))),
+            max_quarantine_rate=float(os.getenv("MAX_QUARANTINE_RATE", "0.05")),
+        )
 
 
 def extraction_window(
@@ -61,7 +70,18 @@ def extract_to_raw(
     run_id: str,
     cfg: RunConfig,
 ) -> dict:
-    start, end = extraction_window(watermark, hour, cfg)
+    """Fetch this hour's window from the API and commit it as the hour's raw partition.
+
+    If the hour already has a committed batch (a re-run: Airflow "clear task", a retry),
+    re-fetch the SAME window it recorded. Recomputing it from today's watermark would give a
+    shorter or empty window, and landing that would replace the hour's real data.
+    """
+    try:
+        previous = read_manifest(store, hour)
+        start = datetime.fromisoformat(previous["window_start"])
+        end = datetime.fromisoformat(previous["window_end"])
+    except NoBatchError:
+        start, end = extraction_window(watermark, hour, cfg)
     result = asyncio.run(client.fetch_range(start, end, window=cfg.extract_window))
     stats = {
         "requests": result.stats.requests,
@@ -143,7 +163,7 @@ def run_hour(
     reprocess: bool = False,
 ) -> RunSummary:
     """One full run for a logical hour. reprocess=True skips extraction and reuses S3."""
-    cfg = cfg or RunConfig()
+    cfg = cfg or RunConfig.from_env()
     hour = floor_hour(hour)
     run_id = new_run_id(hour)
     mode = "reprocess" if reprocess else "incremental"
@@ -212,7 +232,7 @@ def full_reload(
     Streams one day at a time into staging (so memory stays small), then swaps the target's
     contents in the same transaction. Doesn't touch S3 or the watermark.
     """
-    cfg = cfg or RunConfig()
+    cfg = cfg or RunConfig.from_env()
     run_id = new_run_id(until) + "-full"
     wh.start_run(conn, run_id, "full_reload", window_start=since, window_end=until)
     total = n_valid = n_rejected = 0

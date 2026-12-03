@@ -122,7 +122,10 @@ Code: `mock_crm/generate.py` (dataset), `mock_crm/store.py` (queries), `mock_crm
 ### Records change over time (why upserts will matter)
 12% of records get a **second version** later (minutes to days after creation): the customer
 reports the message, an investigation corrects the label, or the conversation grows. Every version
-is stored with `updated_at` (when it became current) and `superseded_at` (when it was replaced).
+is stored with `updated_at` (the timestamp the record carries), `visible_at` (when the API can
+first see it) and `superseded_at` (when the next version became visible). Usually `visible_at`
+equals `updated_at`, but since Phase 4 about 1% of versions commit 1–10 minutes late, like a long
+transaction in a real CRM. That's what the pipeline's lookback window exists for.
 The API shows each record **as it looked at "now"**. So the same `record_id` can show up again in
 a later hourly run with new values. Appending blindly would give duplicates; Phase 4's MERGE
 updates the existing row instead.
@@ -552,6 +555,12 @@ work. A watermark that's ahead loses data.**
 Because each run starts from the watermark rather than from "its own hour", a run after an
 outage automatically catches up everything it missed.
 
+**Re-running an hour that's already loaded** (a retry, Airflow's "clear task") re-fetches the
+**same window** recorded in that hour's committed manifest. It does *not* recompute the window
+from today's watermark. A bug found in review: recomputing it gave the re-run an empty window,
+and landing that batch then replaced (deleted) the hour's real raw data. The test now checks the
+partition holds the same window and the same records before and after a re-run.
+
 ### Lookback window: catching late arrivals
 In real databases a row stamped `updated_at = 10:58` might only become **visible** at 11:04: a
 long transaction, a replica lagging behind, clock skew between app servers. If the 11:00 run
@@ -576,9 +585,12 @@ of 126,355 rows read (~20%)** were already loaded. That's why the MERGE must be 
 ### MERGE (upsert) and idempotency
 **Idempotent** = running it twice gives the same result as running it once. The MERGE
 (`sql/warehouse/merge_customer_interactions.sql`) is built so that's true:
-1. **Dedupe the batch first:** if a `record_id` appears twice, keep the newest. A MERGE that
-   matches one target row from two source rows is an error in Postgres and Snowflake alike, and
-   on Snowflake there's no primary key to save you (below).
+1. **Dedupe the batch first:** if a `record_id` appears twice, keep the newest. Without that:
+   for a record already in the target, two source rows matching one target row is an error
+   (Postgres always; Snowflake by default, `ERROR_ON_NONDETERMINISTIC_MERGE`). For a **new**
+   record it's worse: Postgres at least fails on the primary key, but Snowflake doesn't enforce
+   primary keys, so it would quietly **insert both rows**, and your "unique" table has
+   duplicates.
 2. **`WHEN NOT MATCHED` → INSERT** new records.
 3. **`WHEN MATCHED AND s.updated_at > t.updated_at` → UPDATE.** Only overwrite with something
    *newer*. Re-running a batch changes nothing (`test_same_batch_twice_is_a_no_op`), and
@@ -634,6 +646,9 @@ cut-off).
 | `TIMESTAMPTZ`, `now()` | `TIMESTAMP_TZ` (or `TIMESTAMP_NTZ` stored as UTC), `CURRENT_TIMESTAMP()` |
 | `TRUNCATE` + reinsert in a transaction for full reload | `INSERT OVERWRITE INTO ... SELECT ...` |
 | DDL is transactional | DDL auto-commits, so keep schema changes out of load transactions |
+
+Both knobs are configurable by env var: `LOOKBACK_MINUTES` (default 15) and
+`MAX_QUARANTINE_RATE` (default 0.05).
 
 ### Simplifications noted
 - The staging table is wiped at the start of each run, which assumes one run at a time. Phase 6

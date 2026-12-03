@@ -59,9 +59,10 @@ def test_pagination_returns_every_record_once_in_order(client):
 def test_clock_hides_records_from_the_future(client, db):
     client.post("/admin/clock", json={"now": "2025-07-15 00:00:00"})
     rows = fetch_all(client)
+    # a record is visible if any of its versions has become visible by then
     expected = sql(
         db,
-        "SELECT COUNT(*) FROM record_versions WHERE version=1 AND created_at <= ?",
+        "SELECT COUNT(DISTINCT record_id) FROM record_versions WHERE visible_at <= ?",
         "2025-07-15 00:00:00",
     )[0][0]
     assert len(rows) == expected

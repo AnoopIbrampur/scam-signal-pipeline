@@ -65,6 +65,9 @@ def detect_schema_version(record: dict) -> int:
 
 
 def _summarise(records: list[dict]) -> dict:
+    # Quarantine entries wrap the original: {"reason": ..., "record": {...}}. Describe the
+    # original records, so a quarantine manifest shows e.g. "schema_versions": {"2": 1200}.
+    records = [r["record"] if set(r) == {"reason", "record"} else r for r in records]
     versions = Counter(str(detect_schema_version(r)) for r in records)
     stamps, unparseable = [], 0
     for r in records:
