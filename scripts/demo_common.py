@@ -351,9 +351,12 @@ def wait_for_clear(name: str, timeout_s: int = 180) -> float | None:
 
 
 @contextmanager
-def demo_session(name: str) -> Iterator[None]:
+def demo_session(
+    name: str,
+    banner: str = "a reproduction on SYNTHETIC data (no real customers, no company code).",
+) -> Iterator[None]:
     """Pause the main DAG, quiet the mock's random chaos, and restore everything afterwards."""
-    say(f"{name}: a reproduction on SYNTHETIC data (no real customers, no company code).")
+    say(f"{name}: {banner}")
     was_paused = dag_paused()
     before = main_fingerprint()
     chaos_before = crm_state()["chaos"]

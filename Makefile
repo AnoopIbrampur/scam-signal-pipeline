@@ -1,4 +1,4 @@
-.PHONY: help up down clean ps logs test lint format land show load reprocess full-reload state psql star benchmark-load benchmark-queries \
+.PHONY: help up down clean ps logs test lint format land show load reprocess full-reload state psql star benchmark-load benchmark-queries backfill-first-seen train-model \
 	demo-silent-failure demo-schema-drift benchmark dag-check dag-test init-watermark unpause pause runs rerun-hour backfill test-alerts
 
 # Local-dev settings for commands run on the host (compose sets the same inside containers).
@@ -122,6 +122,12 @@ demo-silent-failure:  ## Reproduce incident 1: green DAG, stale data (needs `mak
 
 demo-schema-drift:  ## Reproduce incident 2: unannounced schema change (needs `make up`, ~3 min)
 	uv run python scripts/demo_schema_drift.py
+
+backfill-first-seen:  ## MOCK-ONLY: fill core.interaction_first_seen for history (~5 min)
+	uv run python scripts/backfill_first_seen.py
+
+train-model:  ## Train + compare the scam models, write docs/model.md (needs loaded warehouse)
+	uv run python -m scam_model.train
 
 benchmark:  ## Concurrency benchmark (needs `make up`); writes docs/benchmarks.md
 	uv run python scripts/benchmark_concurrency.py

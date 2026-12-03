@@ -1,0 +1,46 @@
+uv run python scripts/backfill_first_seen.py
+backfill-first-seen: MOCK-ONLY replay of the CRM's clock.
+   replaying 731 hours, 2026-11-03 06:00 .. 2026-12-03 16:00 UTC
+   11-04 05:00  + 59668 versions
+   11-05 05:00  + 62465 versions
+   11-06 05:00  + 63324 versions
+   11-07 05:00  + 63515 versions
+   11-08 05:00  + 62943 versions
+   11-09 05:00  + 64047 versions
+   11-10 05:00  + 63217 versions
+   11-11 05:00  + 63828 versions
+   11-12 05:00  + 63933 versions
+   11-13 05:00  + 63105 versions
+   11-14 05:00  + 63390 versions
+   11-15 05:00  + 63286 versions
+   11-16 05:00  + 64014 versions
+   11-17 05:00  + 63358 versions
+   11-18 05:00  + 63608 versions
+   11-19 05:00  + 63155 versions
+   11-20 05:00  + 62832 versions
+   11-21 05:00  + 63395 versions
+   11-22 05:00  + 63647 versions
+   11-23 05:00  + 63210 versions
+   11-24 05:00  + 63507 versions
+   11-25 05:00  + 63370 versions
+   11-26 05:00  + 63325 versions
+   11-27 05:00  + 63206 versions
+   11-28 05:00  + 63683 versions
+   11-29 05:00  + 62952 versions
+   11-30 05:00  + 62998 versions
+   12-01 05:00  + 63781 versions
+   12-02 05:00  + 63121 versions
+   12-03 05:00  + 63021 versions
+   12-03 16:00  + 32845 versions
+
+== Checks (all but the last replayed hour)
+   [PASS] every replayed record passed the contract (0 rejected)
+   [PASS] first-seen coverage 1,384,540 of 1,384,540 records
+   [PASS] never-updated records: first-seen length equals core's (1,223,491/1,223,491)
+   captured version is the first-contact version for 99.76% (the rest were updated within minutes, before the hourly run saw them)
+
+== Cleanup
+   mock CRM back on the wall clock, chaos settings restored, main DAG unpaused again
+   [PASS] main warehouse untouched (load_runs, watermark)
+
+backfill-first-seen: all checks passed.
