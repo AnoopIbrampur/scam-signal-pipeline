@@ -23,7 +23,7 @@ never duplicates anything, and any hour can be rebuilt from S3 without calling t
 | incremental vs full reload | 0.27 s per hourly run (median) vs 76.8 s to reload 30 days (1.36M rows) | [benchmarks](benchmarks.md) |
 | star schema vs flat table | 3.5–4.8x faster on 5 business questions, identical answers | [benchmarks](benchmarks.md) |
 | async extraction | 5.8x faster than sequential at 100 ms API latency | [benchmarks](benchmarks.md) |
-| silent failure, same 3-hour outage | buggy code loses 6,619 of 12,505 records (53%); the fix loses 0; freshness alert fires 75 s after the threshold | [incident 1](incidents/01-silent-failure.md) |
+| silent failure, same 3-hour outage | buggy code loses 6,619 of 12,505 records (53%); the fix loses 0; freshness alert fires 75 s after the third empty run | [incident 1](incidents/01-silent-failure.md) |
 | schema drift | 100% of v2 records rejected, 0 bad rows loaded; recovered from S3 with 0 API calls; 12,505/12,505 identical to the API | [incident 2](incidents/02-schema-drift.md) |
 | scam classifier (test set, 3.0% scams) | LightGBM PR-AUC 0.493 vs logistic regression 0.381 (difference +0.112, 95% CI +0.104 to +0.121) | [model](model.md) |
 | review queue, top 2% of interactions | precision 0.60, recall 0.34 | [model](model.md) |
@@ -31,27 +31,30 @@ never duplicates anything, and any hour can be rebuilt from S3 without calling t
 
 ## Incident 1: green DAG, stale data (30 seconds)
 
-> The CRM API failed for a few hours. Our extract step caught the error, logged it and returned
-> zero rows, so every run went green, and the watermark moved forward anyway. When the API came
-> back we started reading after the outage, and those hours were never loaded. I fixed it in
-> three layers: fail the task on errors, so retries and alerts kick in; move the watermark only
-> to the newest record actually loaded; and alert on the data's freshness from outside the
-> scheduler. In my rebuild, on the same outage, the buggy code loses 53% of the records and the
-> fixed code loses none. The live drill also showed me that alerting on the watermark would
-> have missed it, because the watermark is the number the bug corrupts.
+> At UnifyCX: the CRM API failed, our extract step caught the error, logged it and carried on
+> with zero rows, so the DAG stayed green, and the watermark moved forward anyway. There was no
+> freshness check on the data itself. The fix there: fail the task on errors, retries plus
+> alerts, a freshness check, and advance the watermark only after a successful load.
+>
+> Then the rebuild: I reproduced it on synthetic data to prove the fix. On the same 3-hour
+> outage the buggy code loses 53% of the records and the fixed code loses none. Building the
+> drill also taught me something new: my first freshness alert measured the watermark, which
+> the bug keeps moving, so it would have stayed quiet. It now measures the newest record
+> actually in the warehouse.
 
 ## Incident 2: unannounced schema change (30 seconds)
 
-> The CRM changed its timestamp format from `2025-07-15 14:30:00` to `2025-07-15T14:30:00Z`
+> At UnifyCX the CRM changed its timestamp format from `2025-07-15 14:30:00` to `2025-07-15T14:30:00Z`
 > with no notice, which broke parsing and the watermark logic. The fix: a schema contract that
 > runs before loading and fails the run loudly, an explicit adapter for the new format, and a
-> reprocess of the failed hours from the raw files already in S3. In the rebuild the contract
+> reprocess of the failed batch from the raw files already in S3. In my rebuild the contract
 > rejects 100% of the new records, nothing bad reaches the warehouse, and recovery takes zero
 > API calls. Then the people part: ask the upstream team for versioning or a changelog.
 
 ## The model (30 seconds)
 
-> Scams are 3% of interactions, so I measured PR-AUC, not accuracy or ROC-AUC, and split by
+> This part is the rebuild only, on synthetic labels from the generator's own formula, so the
+> numbers show the method, not real-world performance. Scams are 3% of interactions, so I measured PR-AUC, not accuracy or ROC-AUC, and split by
 > time, not at random. The first version looked weak until I found the leak: the warehouse
 > stores each record's *current* state, which includes things that only happen after a scam is
 > reported. I added a point-in-time table that keeps each record as first seen. On that,
