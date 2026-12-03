@@ -28,8 +28,9 @@ up: .env  ## Build and start every service, wait until all are healthy
 down:  ## Stop services (keeps data volumes)
 	docker compose down
 
-clean:  ## Stop services AND delete all data volumes
+clean:  ## Stop services AND delete all data volumes (and .env: next `make up` picks a new start)
 	docker compose down -v
+	rm -f .env
 
 ps:  ## Show service status
 	docker compose ps
@@ -87,7 +88,7 @@ dag-check:  ## Parse the DAG inside Airflow and show any import errors
 	$(AIRFLOW) dags list-import-errors
 	$(AIRFLOW) tasks list $(DAG)
 
-dag-test:  ## Run one hour in-process, no scheduler: make dag-test HOUR=... (loads the hour BEFORE it)
+dag-test:  ## One run in-process (pause first; loads the hour BEFORE HOUR): make dag-test HOUR=...
 	docker compose exec -T -e DAGRUN_DEADLINE_MINUTES=0 airflow airflow dags test $(DAG) $(HOUR)
 
 init-watermark:  ## Hand off from a full reload: start the watermark at core's newest row
@@ -105,9 +106,9 @@ runs:  ## Recent DAG runs and their data intervals
 rerun-hour:  ## Clear one run so it runs again: make rerun-hour HOUR=2026-12-03T07:00:00+00:00
 	$(AIRFLOW) tasks clear $(DAG) -s $(HOUR) -e $(HOUR) -y
 
-backfill:  ## Re-run a range of hours: make backfill FROM=... TO=...
+backfill:  ## Re-run a range of hours (pause first): make backfill FROM=... TO=...
 	$(AIRFLOW) backfill create --dag-id $(DAG) --from-date $(FROM) --to-date $(TO) \
-		--reprocess-behavior completed
+		--reprocess-behavior completed --max-active-runs 1
 
 demo-silent-failure:  ## Reproduce incident 1 (Phase 8)
 	@echo "Not built yet: arrives in Phase 8."

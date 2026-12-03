@@ -71,11 +71,17 @@ def post_slack(text: str) -> None:
         httpx.post(url, json={"text": text}, timeout=5).raise_for_status()
 
 
-def mark_load_failed(load_run_id: str, error: str) -> None:
+# Tasks after advance_watermark: by then the rows ARE merged and the watermark has moved, so
+# the run log must not just say "failed" (that would suggest the hour wasn't loaded).
+POST_LOAD_TASKS = {"build_star_schema", "data_quality_checks"}
+
+
+def mark_load_failed(load_run_id: str, task_id: str, error: str) -> None:
     from pipeline import warehouse as wh
 
+    status = "post_load_failed" if task_id in POST_LOAD_TASKS else "failed"
     with wh.connect() as conn:
-        wh.finish_run(conn, load_run_id, "failed", error=error[:2000])
+        wh.finish_run(conn, load_run_id, status, error=f"{task_id}: {error}"[:2000])
 
 
 def task_failed(
@@ -94,7 +100,7 @@ def task_failed(
     broken = []
     steps: list[tuple[str, Any]] = [
         ("metric", lambda: push_failure_metric(dag_id, task_id, logical_hour)),
-        ("load_runs", lambda: mark_load_failed(load_run_id, f"{task_id}: {error}")),
+        ("load_runs", lambda: mark_load_failed(load_run_id, task_id, error)),
         (
             "slack",
             lambda: post_slack(

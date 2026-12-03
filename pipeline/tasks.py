@@ -73,16 +73,19 @@ def extraction_window(
 ) -> tuple[datetime, datetime]:
     """[start, end) to ask the API for.
 
-    start = watermark - lookback   (no watermark yet: the start of its own hour - lookback)
+    start = min(watermark, start of the hour) - lookback
     end   = end of the logical hour
 
-    Starting from the watermark, not from `hour`, means a run after an outage automatically
-    catches up everything it missed. The lookback re-reads a few minutes we already have,
-    to pick up records that were written late with an earlier updated_at.
+    Normal hourly run: the watermark is just before the hour, so it starts there.
+    After an outage: the watermark is hours behind, so the run catches up everything missed.
+    Backfill of an old hour (watermark already past it): the hour's own window. Without the
+    min(), the window would be empty and the run would load nothing and still go green,
+    which is exactly the silent failure this project reproduces.
+    The lookback re-reads a few minutes we already have, to pick up late-written records.
     """
-    end = floor_hour(hour) + timedelta(hours=1)
-    start = (watermark or floor_hour(hour)) - lookback
-    return min(start, end), end
+    hour = floor_hour(hour)
+    start = min(watermark or hour, hour) - lookback
+    return start, hour + timedelta(hours=1)
 
 
 def extract(

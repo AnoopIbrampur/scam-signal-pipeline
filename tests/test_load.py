@@ -164,6 +164,21 @@ def test_extraction_window_uses_watermark_minus_lookback():
     )
     wm = datetime(2025, 7, 15, 6, 40, tzinfo=UTC)  # 3 hours behind: catch up from there
     assert extraction_window(wm, hour, cfg)[0] == datetime(2025, 7, 15, 6, 25, tzinfo=UTC)
+    ahead = datetime(2025, 7, 16, 0, 0, tzinfo=UTC)  # a backfill: watermark already past it
+    assert extraction_window(ahead, hour, cfg)[0] == hour - timedelta(minutes=15)
+
+
+def test_backfilling_an_hour_behind_the_watermark_loads_its_data(conn, api):
+    """An hour that never ran, with the watermark already past it, must fetch its own window
+    (not an empty one) and load its rows."""
+    store = MemoryStore()
+    at(api, DAY_START + timedelta(hours=5))
+    run_hour(DAY_START + timedelta(hours=3), store=store, conn=conn, client=client(api))
+    wm = wh.get_watermark(conn)
+    s = run_hour(DAY_START + timedelta(hours=1), store=store, conn=conn, client=client(api))
+    assert s.extracted > 0 and s.counts.inserted > 0
+    assert s.window_start == DAY_START + timedelta(minutes=45)
+    assert wh.get_watermark(conn) == wm  # GREATEST: the backfill didn't move it back
 
 
 def test_failed_merge_does_not_advance_watermark(conn, api, monkeypatch):
