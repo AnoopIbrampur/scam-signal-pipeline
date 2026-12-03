@@ -1443,7 +1443,7 @@ example a bandit to split review capacity between the classifier's queue and the
 
 ### The guard test: the silent-failure bug, inside the test suite
 The warehouse tests skip when Postgres isn't running, which is right on a laptop (`make test`
-before `make up` shouldn't fail 40 tests). In CI the same rule is dangerous. If the Postgres
+before `make up` shouldn't fail every warehouse test). In CI the same rule is dangerous. If the Postgres
 service breaks, those tests turn into skips, the build stays green, and nobody notices that
 half the suite stopped running. That is Incident 1 again: green, but nothing was checked.
 
