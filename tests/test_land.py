@@ -131,9 +131,8 @@ def test_part_files_are_gzipped_json_lines():
 
 def s3_available():
     try:
-        S3Store("probe", endpoint_url=os.getenv("S3_ENDPOINT_URL", "http://localhost:8333")).list(
-            ""
-        )
+        endpoint = os.getenv("S3_ENDPOINT_URL", "http://localhost:8333")
+        S3Store("probe", endpoint).client.list_buckets()
         return True
     except Exception:
         return False
