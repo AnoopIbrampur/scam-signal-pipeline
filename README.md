@@ -17,6 +17,8 @@ piece as it is built.
 Needs Docker and [uv](https://docs.astral.sh/uv/).
 
 ```bash
+git clone https://github.com/AnoopIbrampur/scam-signal-pipeline.git
+cd scam-signal-pipeline
 make up      # build + start everything, waits until healthy
 make test    # run tests
 make down    # stop (make clean also deletes data)
