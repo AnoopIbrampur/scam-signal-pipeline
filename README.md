@@ -9,7 +9,7 @@ in S3, validates them against a schema contract, loads them incrementally into a
 (watermark + MERGE), models them as a star schema, and monitors freshness and quality. The
 records feed a scam/spam classifier.
 
-**Status:** Phase 6 (mock CRM API → async extractor → S3 raw zone → schema contract → watermark + MERGE into Postgres → star schema, scheduled hourly by an Airflow DAG). Later phases fill in each stage. `LEARNING.md` explains every
+**Status:** Phase 7 (mock CRM API → async extractor → S3 raw zone → schema contract → watermark + MERGE into Postgres → star schema, scheduled hourly by an Airflow DAG, with data-quality checks, Prometheus alerts and a Grafana dashboard). Later phases fill in each stage. `LEARNING.md` explains every
 piece as it is built.
 
 ## Quickstart
@@ -100,3 +100,27 @@ Retries 3× with exponential backoff (schema-contract violations fail at once, n
 that fails for good pushes `crm_task_last_failure_timestamp_seconds` to the Pushgateway, marks the
 run failed in `ops.load_runs`, and posts to Slack if `SLACK_WEBHOOK_URL` is set. A DeadlineAlert
 fires if a run isn't done 45 minutes after it was queued.
+
+## Data quality and monitoring
+
+After every run, 7 SQL checks (freshness, volume, duplicates, null rates, accepted values, star
+vs core) are saved to `ops.dq_results`. Tasks push metrics to the Pushgateway; the mock CRM is
+scraped at `/metrics`. Alert rules live in `monitoring/prometheus/rules/crm.yml`:
+
+| alert | fires when |
+|---|---|
+| CrmWatermarkLagHigh | warehouse more than 2 h behind the source's clock |
+| CrmWatermarkMetricMissing / CrmSourceUnreachable | the inputs to freshness are missing |
+| CrmZeroRowsTwoRuns | the last 2 hourly runs loaded zero rows |
+| CrmQuarantineRateHigh | more than 1% of a run's records failed the contract |
+| CrmDagTaskFailed | a task failed for good and no run has succeeded since |
+| CrmDeadlineMissed, CrmDqWarning | warnings |
+
+```bash
+make test-alerts   # promtool: check the rules and run their unit tests
+```
+
+Dashboard: http://localhost:3000/d/crm-pipeline. Below, the freshness alert firing during a live
+run (mock CRM clock moved 3 hours ahead):
+
+![Grafana dashboard with the freshness alert firing](docs/images/grafana-freshness-alert.jpg)

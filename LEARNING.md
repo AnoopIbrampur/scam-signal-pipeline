@@ -979,3 +979,144 @@ alerts. That's why Phase 7 adds a freshness alert in Prometheus, which is outsid
 - The star is rebuilt in full every hour (~17 s). Fine here; at scale it would be incremental.
 - The DAG's start date comes from `.env`, written once by `make up` (3 hours back) so a fresh
   clone's first catchup is short.
+
+## Phase 7: data-quality checks and monitoring
+
+**What I built:**
+- `pipeline/quality.py`: 7 SQL checks after every run, results saved in `ops.dq_results`.
+- `pipeline/metrics.py`: pushes run metrics to the Prometheus Pushgateway.
+- A `/metrics` endpoint on the mock CRM, which Prometheus scrapes directly.
+- `monitoring/prometheus/rules/crm.yml`: 8 alert rules, each with a promtool unit test.
+- A provisioned Grafana dashboard: `monitoring/grafana/dashboards/crm-pipeline.json`.
+- `pipeline/logs.py`: JSON log lines carrying the load run id.
+
+### "Did it run?" vs "is the data right?"
+The incident was a green DAG with stale data. Airflow answers "did it run?". It said yes, and
+it was right: the job ran, and it loaded nothing. "Is the data right?" needs checks on the data
+itself:
+
+| check | severity | question |
+|---|---|---|
+| freshness | error | is the newest `updated_at` in core within 2 h of the run's hour? |
+| volume_nonzero | warn | did this run load any rows? |
+| volume_vs_trailing_avg | warn | is it between 0.25x and 4x the last 24 hours' average? |
+| no_duplicate_record_ids | error | one row per record in core and in the fact? |
+| null_rate_key_columns | error | key columns ≤ 1% null for this hour's rows? |
+| accepted_values | error | channel, region and is_scam only contain known values? |
+| star_fact_matches_core | error | same row count in the fact as in core? |
+
+- **Error vs warn:** an error fails the task (red in Airflow, failure alert). A warning is saved
+  and pushed, and Prometheus decides. Stale data is an error because it's the incident. One empty
+  hour is only a warning, because a real CRM can have a quiet hour; two in a row pages
+  (`CrmZeroRowsTwoRuns`).
+- **Freshness reads core, not the watermark.** The watermark is our bookkeeping; the check should
+  test what consumers see.
+- **The trailing average skips some runs.** The 30-day reload is one 1.36M-row "run", and
+  backfills and reruns repeat hours, so the average uses only the latest hourly run for each hour.
+- **Why plain SQL, not Great Expectations or Soda:** each check is a SELECT anyone can read and run
+  by hand; no new dependency, config format or docs site. Those tools pay off with hundreds of
+  tables, many authors and data docs. With 7 checks on one table they'd be mostly ceremony.
+
+### Metrics vs logs vs traces
+- **Metrics:** numbers over time (rows loaded, lag in seconds). Cheap to keep and to alert on.
+  They tell you *that* something is wrong.
+- **Logs:** one line per event, with detail (which run, which reason). They tell you *why*.
+- **Traces:** one request followed across services, with timings per step. They tell you
+  *where*. A batch pipeline with one process per task doesn't need them; a microservice mesh does.
+
+**Prometheus** scrapes and stores metrics and evaluates alert rules. **Loki** stores logs,
+indexed by labels, queried like Prometheus (I skipped it: Airflow already keeps task logs).
+**Grafana** draws dashboards from both and doesn't store data itself. The **Pushgateway** holds
+metrics pushed by short jobs so Prometheus can scrape them.
+
+### Push or scrape?
+An Airflow task lives for seconds and Prometheus scrapes every 15 s, so it would usually miss
+it. Batch jobs **push** to the Pushgateway, which keeps the last value. The mock CRM is a
+long-running server, so it's **scraped** at `/metrics`. Rule of thumb: services get scraped,
+batch jobs push.
+Two traps:
+- **A push replaces the whole group** with the same grouping key. So load, dq, success and
+  failure each push under their own `kind`; otherwise each push would delete the others' metrics.
+- **The Pushgateway forgets everything on restart.** It now persists to a volume.
+
+### Missing data never fires an alert
+An alert rule is a query; if the metric doesn't exist the query returns nothing and the alert is
+silent. That's the silent-failure pattern again, inside monitoring. So the key inputs have "is it
+missing?" rules: `CrmWatermarkMetricMissing` (`absent(...)` for 10 min) and
+`CrmSourceUnreachable` (`up == 0`). After I restarted the Pushgateway (before adding
+persistence), `CrmWatermarkMetricMissing` went to pending within a minute, as designed.
+
+### Freshness is measured against the source's clock
+`CrmWatermarkLagHigh`: source "now" minus the watermark > 2 h for 1 min.
+- **What "source now" is:** the mock CRM exposes its clock as `crm_source_now_timestamp_seconds`.
+  In wall-clock mode that's real time, so a dead scheduler is still caught: nothing pushes, the
+  clock keeps moving, the lag grows.
+- **Why not `time()`:** production would use `time()`. The source clock lets the incident demo
+  fast-forward 3 hours instead of waiting 3.
+- **The watermark gauge is read back from `ops.pipeline_state`** after the GREATEST update, never
+  taken from the run's own max. Otherwise a backfill of an old hour would push an old value and
+  page someone for nothing.
+
+### "Did it run?" in Prometheus
+`CrmDagTaskFailed` fires when the newest task failure is more recent than the last fully
+successful run, and resolves on the next success. The failure metric comes from the Phase 6
+failure callback.
+
+### Structured logs, and what I found
+Every line our code writes is JSON with `load_run_id`, `logical_hour` and its own fields, e.g.
+`{"event":"merged","inserted":1427,"updated":214,"load_run_id":"20261203T0700Z-7bfe863d",...}`.
+The run id joins a log line to `ops.load_runs`, the S3 manifest and the metrics.
+- **Finding:** Airflow 3 already writes task logs as JSON (via structlog), but its bridge from
+  Python's logging **drops `extra=` fields**. My first version passed every unit test and showed
+  no fields in the real task log. Airflow's structlog chain does merge structlog *context
+  variables* into every line, so the logger binds the fields there too.
+- **Every line?** Every line written after the task code starts. Airflow's own startup lines carry
+  Airflow's `run_id`, which the load run id is derived from.
+
+### What I verified live (not just in tests)
+| scenario | what happened |
+|---|---|
+| schema drift on a rerun | `validate` failed → `CrmDagTaskFailed` firing ~20 s later |
+| API returns empty 200s for 2 hours | both runs **green**; DQ warning on the first, `CrmZeroRowsTwoRuns` on the second; watermark unchanged |
+| outage off, rerun both hours | data back, alerts resolved |
+| source clock +3 h | `CrmWatermarkLagHigh` pending in ~20 s, firing after its 1-minute `for` |
+
+Screenshots: `docs/images/grafana-*.jpg`. During the empty-200 hours the dashboard's **"API
+errors" panel showed 0**. The API answered 200 with empty pages, so no error metric moves. Only
+volume and freshness checks catch that kind of failure, which is the whole lesson of incident 1.
+
+**Testing the rules:** `make test-alerts` runs `promtool test rules`: fake time series in, expected
+alerts out at given times. To check the tests can fail, I raised the lag threshold tenfold in a
+copy; the test failed as it should.
+
+> **Q: How would you have caught the silent failure earlier?**
+> Monitor the data, not the job. A freshness check (newest record vs now) and a volume check
+> (rows per run vs normal) both fail when a job "succeeds" with no data. I'd alert on them from
+> outside the scheduler (Prometheus), so they still fire if the scheduler itself dies, and add
+> an "is the metric missing?" alert so lost monitoring isn't mistaken for good news.
+
+> **Q: Metrics, logs or traces: which do you reach for?**
+> Metrics to know something's wrong and to alert, logs to find out why (searchable by run id),
+> traces to see where time goes across services. For a batch pipeline: metrics plus structured
+> logs; traces matter more for request-driven microservices.
+
+> **Q: Great Expectations or plain SQL checks?**
+> Plain SQL for a handful of checks: readable, no dependency, runs anywhere. GE or Soda when there
+> are many tables and authors and you want shared rules, profiling and data docs. The checks
+> matter far more than the framework.
+
+> **Q: Why can't you alert on "time since the DAG last succeeded" from inside the DAG?**
+> Because if the DAG stops running, the check never runs. Freshness alerting has to live outside
+> the thing it watches. Mine is in Prometheus, using the source's clock.
+
+### Simplifications noted
+- **No Alertmanager:** Prometheus evaluates the rules and Grafana shows them, but nothing routes
+  them to a phone. Production would add Alertmanager (routing, grouping, silences). The Slack hook
+  from Phase 6 covers task failures only.
+- **No Loki:** logs stay in Airflow's task log files.
+- **The load gauges show the latest run.** A backfill of an old hour overwrites the row counts
+  until the next hourly run; the watermark gauge is protected (see above).
+- **The Pushgateway runs as root** in compose, because the named volume is root-owned. Fine
+  locally; production would fix the volume's ownership.
+- **The dashboard JSON was generated by a short script,** then committed; the JSON is the source
+  of truth.
