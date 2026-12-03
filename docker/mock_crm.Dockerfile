@@ -1,6 +1,6 @@
 FROM python:3.12-slim
 WORKDIR /app
-RUN pip install --no-cache-dir "fastapi>=0.115" "uvicorn>=0.30"
+RUN pip install --no-cache-dir "fastapi>=0.115" "uvicorn>=0.30" "prometheus-client>=0.20"
 COPY mock_crm/ ./mock_crm/
 EXPOSE 8000
 # First start: generate the synthetic dataset into the volume (skipped if it already exists).

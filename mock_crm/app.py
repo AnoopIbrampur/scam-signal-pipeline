@@ -23,7 +23,9 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, generate_latest
+from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily
 from pydantic import BaseModel
 
 from mock_crm.chaos import Chaos, SimClock, TokenBucket
@@ -77,6 +79,44 @@ class ClockChange(BaseModel):
     advance_minutes: float | None = None  # move a manual clock forward
 
 
+class _ApiCollector:
+    """Turns the app's own state into Prometheus metrics at scrape time.
+
+    A custom collector on a per-app registry (not module-level Counters on the default
+    registry), so tests can create many apps without "duplicated timeseries" errors.
+    """
+
+    def __init__(self, state: object) -> None:
+        self.state = state
+
+    def collect(self) -> object:
+        st = self.state
+        c = CounterMetricFamily(
+            "crm_api_responses",
+            "Responses served by the mock CRM API, by outcome",
+            labels=["outcome"],
+        )
+        for outcome, n in sorted(st.counts.items()):
+            if outcome != "requests":
+                c.add_metric([outcome], n)
+        yield c
+        # The source system's idea of "now". In wall mode this is real time; demos switch the
+        # clock to manual and jump it forward, and the freshness alert follows (Phase 8).
+        yield GaugeMetricFamily(
+            "crm_source_now_timestamp_seconds",
+            "Current time in the CRM (simulated clock; equals real time in wall mode)",
+            value=st.clock.now().replace(tzinfo=UTC).timestamp(),
+        )
+        yield GaugeMetricFamily(
+            "crm_api_schema_version",
+            "Payload schema version being served",
+            value=st.chaos.schema_version,
+        )
+        yield GaugeMetricFamily(
+            "crm_api_outage", "1 while the simulated outage is on", value=float(st.chaos.outage)
+        )
+
+
 def create_app(db_path: Path | None = None, seed: int | None = None) -> FastAPI:
     db = db_path or Path(os.getenv("CRM_DB_PATH", "data/crm.sqlite"))
     app = FastAPI(title="Mock CRM API (synthetic data)")
@@ -95,6 +135,12 @@ def create_app(db_path: Path | None = None, seed: int | None = None) -> FastAPI:
         state.counts = Counter()
 
     reset()
+    registry = CollectorRegistry()
+    registry.register(_ApiCollector(state))
+
+    @app.get("/metrics")
+    def metrics() -> Response:
+        return Response(generate_latest(registry), media_type=CONTENT_TYPE_LATEST)
 
     @app.get("/health")
     def health() -> JSONResponse:

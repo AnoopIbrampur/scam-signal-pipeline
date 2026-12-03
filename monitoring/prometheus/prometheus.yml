@@ -1,5 +1,9 @@
 global:
   scrape_interval: 15s
+  evaluation_interval: 15s   # alert rules are checked every 15 s (default 1 min)
+
+rule_files:
+  - /etc/prometheus/rules/*.yml
 
 scrape_configs:
   - job_name: prometheus
@@ -7,8 +11,12 @@ scrape_configs:
       - targets: ["localhost:9090"]
   # Batch jobs (Airflow tasks) live for seconds, too short to be scraped.
   # They PUSH metrics to the Pushgateway; Prometheus scrapes the gateway.
+  # honor_labels keeps the job/kind labels the pushers set.
   - job_name: pushgateway
     honor_labels: true
     static_configs:
       - targets: ["pushgateway:9091"]
-  # Phase 7 adds a scrape job for the mock CRM's own /metrics endpoint.
+  # The mock CRM is a long-running server, so it's scraped directly.
+  - job_name: mock_crm
+    static_configs:
+      - targets: ["mock-crm:8000"]

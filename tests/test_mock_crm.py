@@ -164,3 +164,22 @@ def test_new_records_arriving_mid_pagination_cause_no_skips(client):
 def test_health(client, tmp_path):
     assert client.get("/health").status_code == 200
     assert TestClient(create_app(tmp_path / "missing.sqlite")).get("/health").status_code == 503
+
+
+def test_metrics_endpoint_reports_responses_and_source_clock(tmp_path):
+    from datetime import datetime
+
+    from fastapi.testclient import TestClient
+
+    from mock_crm.app import create_app
+
+    db = tmp_path / "crm.sqlite"
+    generate(db, 200, seed=1, history_days=1, future_days=1, anchor=datetime(2025, 7, 15))
+    app = create_app(db, seed=1)
+    create_app(db, seed=2)  # a second app must not clash in the registry
+    c = TestClient(app)
+    app.state.clock.set(datetime(2025, 7, 15, 10))
+    c.get("/customers", params={"limit": 5})
+    body = c.get("/metrics").text
+    assert 'crm_api_responses_total{outcome="200"}' in body
+    assert "crm_source_now_timestamp_seconds 1.7525736e+09" in body

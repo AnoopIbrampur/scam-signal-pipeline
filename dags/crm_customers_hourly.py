@@ -15,14 +15,14 @@ from __future__ import annotations
 
 import logging
 import os
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from airflow.sdk import DAG, SyncCallback, get_current_context, task
 from airflow.sdk.definitions.deadline import DeadlineAlert, DeadlineReference
 from airflow.sdk.exceptions import AirflowFailException
 from airflow.timetables.interval import CronDataIntervalTimetable
 
-from pipeline import alerts, star
+from pipeline import alerts, logs, metrics, quality, star
 from pipeline import tasks as t
 from pipeline import warehouse as wh
 from pipeline.contract import ContractViolation
@@ -54,8 +54,12 @@ def _hour() -> datetime:
 
 
 def _run_id() -> str:
+    """The load run id for this (hour, DAG run). Also tags every log line from here on
+    (one task = one process, so setting it once is enough)."""
     ctx = get_current_context()
-    return t.load_run_id(_hour(), ctx["dag_run"].run_id)
+    run_id = t.load_run_id(_hour(), ctx["dag_run"].run_id)
+    logs.set_run_context(run_id, _hour())
+    return run_id
 
 
 def _store() -> S3Store:
@@ -129,8 +133,13 @@ with DAG(
 
     @task
     def land_raw(pending: dict) -> dict:
+        _run_id()  # sets the log context
         m = t.land_raw(_store(), pending)
-        return {k: m[k] for k in ("window_start", "window_end", "record_count", "run_id")}
+        codes = m["extract_stats"].get("status_counts", {})
+        return {
+            **{k: m[k] for k in ("window_start", "window_end", "record_count", "run_id")},
+            "api_errors": sum(n for code, n in codes.items() if code != "200"),
+        }
 
     @task
     def validate(landed: dict) -> dict:
@@ -170,16 +179,38 @@ with DAG(
             batch_duplicates=merged["batch_duplicates"],
             watermark_after=parse_utc(wm["watermark_after"]) if wm["watermark_after"] else None,
         )
+        stored = wh.get_watermark(conn)  # after GREATEST: never an old hour's value
+        metrics.safe(
+            metrics.push_load,
+            logical_hour_ts=_hour().timestamp(),
+            extracted=checked["total"],
+            valid=checked["valid"],
+            quarantined=checked["quarantined"],
+            inserted=merged["inserted"],
+            updated=merged["updated"],
+            api_errors=landed["api_errors"],
+            watermark_ts=stored.timestamp() if stored else None,
+            consecutive_empty=quality.consecutive_empty_runs(conn),
+        )
         return wm
 
     @task
     def build_star_schema(wm: dict) -> dict:
+        _run_id()
         return star.build_star(wh.connect())
 
     @task
     def data_quality_checks(built: dict) -> dict:
-        end = get_current_context()["data_interval_end"]
-        return t.data_quality_checks(wh.connect(), end, MAX_STALENESS)
+        ctx = get_current_context()
+        run_id = _run_id()
+        results = t.data_quality_checks(
+            wh.connect(), run_id, _hour(), ctx["data_interval_end"], MAX_STALENESS
+        )
+        metrics.safe(metrics.push_dq, results)  # pushed BEFORE failing, so Grafana sees why
+        quality.enforce(results)  # raises on any error-severity check
+        started = ctx["dag_run"].start_date
+        metrics.safe(metrics.push_success, (datetime.now(UTC) - started).total_seconds())
+        return {r.check: r.passed for r in results}
 
     pending = extract()
     landed = land_raw(pending)
