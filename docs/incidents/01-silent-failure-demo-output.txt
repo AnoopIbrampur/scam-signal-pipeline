@@ -1,0 +1,59 @@
+uv run python scripts/demo_silent_failure.py
+demo-silent-failure: a reproduction on SYNTHETIC data (no real customers, no company code).
+
+== Scenario A: the buggy extract (BUGGY_SWALLOW_ERRORS=1), outage in H1..H3
+   hour         API      DAG run   loaded  watermark        data lag   wm lag
+   12-03 18:00  ok       success     3489  12-03 19:00:00      0h05m    0h05m
+   12-03 19:00  500s     success        0  12-03 20:00:00      1h05m    0h05m
+   12-03 20:00  500s     success        0  12-03 21:00:00      2h05m    0h05m
+   12-03 21:00  500s     success        0  12-03 22:00:00      3h05m    0h05m
+   [PASS] every buggy run is GREEN, outage hours included
+   [PASS] the outage hours loaded 0 rows
+   [PASS] the watermark moved anyway, to 12-03 22:00:00 (end of the outage)
+
+== Prometheus, with the source clock at the end of the outage
+   (waiting for the next scrape and rule evaluation...)
+   CrmDataFreshnessLagHigh: pending (t+10s)
+   CrmDataFreshnessLagHigh: firing (t+86s)
+   crm:data_lag_seconds      = 3.08 h   (source clock - newest record in the warehouse)
+   crm:watermark_lag_seconds = 5 min   (source clock - watermark: looks healthy, and is wrong)
+   [PASS] CrmDataFreshnessLagHigh fired (86 s after the last outage run)
+   [PASS] CrmZeroRowsTwoRuns is firing too (3 empty runs in a row)
+   [PASS] nothing says a task FAILED: from Airflow's side all is well
+
+== API back: H4 with the buggy code
+   [PASS] H4 green
+   rows in the warehouse, by hour of last update: 18:00=2759, 19:00=0, 20:00=0, 21:00=522, 22:00=1933
+
+== Scenario B: the fixed code, same hours, same outage
+   hour         API      DAG run   loaded  watermark        data lag   wm lag
+   12-03 18:00  ok       success     3489  12-03 18:59:59      0h05m    0h05m
+   12-03 19:00  500s     failed         0  12-03 18:59:59      1h05m    1h05m
+   12-03 20:00  500s     failed         0  12-03 18:59:59      2h05m    2h05m
+   12-03 21:00  500s     failed         0  12-03 18:59:59      3h05m    3h05m
+   12-03 22:00  ok       success     9074  12-03 22:59:56      0h05m    0h05m
+   [PASS] outage hours fail RED; H0 and H4 succeed
+   [PASS] the watermark stayed at 12-03 18:59:59 through the outage
+   [PASS] H4 caught up: 9074 rows; every hour present: 18:00=2723, 19:00=2557, 20:00=2461, 21:00=2122, 22:00=1933
+   CrmDataFreshnessLagHigh: resolved (t+45s)
+   [PASS] the freshness alert resolved once the data was current
+
+== Did anything get lost?
+   API truth for H0..H4 (newest version per record): 12505 records
+   buggy run is missing 6619 of them (53%), every one from the outage hours
+   [PASS] the buggy run lost data
+   lost records were last updated 12-03 18:59:12 .. 12-03 21:44:59
+   [PASS] every lost record became visible during the outage (1 of them late arrivals stamped just before it)
+   [PASS] the fixed run has every record the API has: nothing lost
+   [PASS] no duplicate record_ids in either warehouse
+
+== Numbers for docs/incidents/01-silent-failure.md
+   outage: 19:00-22:00 (3 h); buggy watermark after the outage: 12-03 22:00:00; fixed watermark: 12-03 18:59:59
+   records lost by the buggy code: 6619 of 12505
+   freshness alert fired: 86 s after the last outage run; data lag then 3.08 h, watermark lag 5 min
+
+== Cleanup
+   mock CRM back on the wall clock, chaos settings restored, main DAG unpaused again
+   [PASS] main warehouse untouched (load_runs, watermark)
+
+demo-silent-failure: all checks passed.

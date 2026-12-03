@@ -8,3 +8,4 @@ data/
 *.duckdb
 logs/
 .DS_Store
+scratch-demo-last.log

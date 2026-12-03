@@ -117,8 +117,8 @@ test-alerts:  ## Check the Prometheus alert rules and run their unit tests (prom
 	$(PROMTOOL) check rules /etc/prometheus/rules/crm.yml
 	$(PROMTOOL) test rules crm_rules_test.yml
 
-demo-silent-failure:  ## Reproduce incident 1 (Phase 8)
-	@echo "Not built yet: arrives in Phase 8."
+demo-silent-failure:  ## Reproduce incident 1: green DAG, stale data (needs `make up`, ~5 min)
+	uv run python scripts/demo_silent_failure.py
 
 demo-schema-drift:  ## Reproduce incident 2 (Phase 8)
 	@echo "Not built yet: arrives in Phase 8."
