@@ -1419,3 +1419,70 @@ example a bandit to split review capacity between the classifier's queue and the
   the hourly DAG keeps merging. Rerunning later can move the 3rd decimal.
 - **No model serving**: training only. Production would score inside the hourly DAG after the
   MERGE, using exactly the features in `features.py`, and monitor score drift.
+
+## Phase 10: tests, CI, README, interview notes
+
+**What I built:**
+- `.github/workflows/ci.yml`: three jobs on every push and pull request.
+  - **lint-and-test**: ruff (lint and formatting), a compile check of the DAG file, and the
+    whole pytest suite against a real Postgres 16 service container on the same port as
+    `make up` (5434).
+  - **alert-rules**: `make test-alerts`, which runs promtool's syntax check and the alert unit
+    tests from Phase 7.
+  - **compose**: `docker compose config -q`, so a typo in `docker-compose.yml` fails the build.
+- `tests/test_ci.py`: a guard test, explained below.
+- `README.md`: a CI badge, a Mermaid architecture diagram, a headline-results table (every
+  number links to the script output it came from) and a quickstart tour.
+- `make load-history`: a full reload of the mock's whole timeline, so a fresh clone needs no
+  dates typed in.
+- `docs/interview-notes.md`: the short version of this file. It has the 30-second answers for
+  both incidents and the model, the numbers worth remembering, and a one-line answer to each
+  question.
+- UnifyCX is now named in the README, this file and both postmortems, each time with the note
+  that the repo has none of its code or data and isn't affiliated with it.
+
+### The guard test: the silent-failure bug, inside the test suite
+The warehouse tests skip when Postgres isn't running, which is right on a laptop (`make test`
+before `make up` shouldn't fail 40 tests). In CI the same rule is dangerous. If the Postgres
+service breaks, those tests turn into skips, the build stays green, and nobody notices that
+half the suite stopped running. That is Incident 1 again: green, but nothing was checked.
+
+`tests/test_ci.py` fails (not skips) when `REQUIRE_POSTGRES` is set and Postgres can't be
+reached. CI sets it. `pytest -rs` also prints every skip with its reason, so the log shows
+what didn't run. The first CI run: **105 passed, 1 skipped**. The skip is the test against real
+SeaweedFS S3, which needs the whole compose stack.
+
+### What CI does NOT check (and why)
+- **The demos and the live stack.** `make demo-silent-failure` needs Airflow, the mock CRM,
+  SeaweedFS and Prometheus running, about 8 minutes of real hourly runs. That's too heavy for
+  every push. The demos check themselves (PASS/FAIL lines, non-zero exit), so they are the
+  integration test, run by hand before a release.
+- **The DAG inside Airflow.** CI compiles the DAG file but doesn't install Airflow (a large
+  dependency tree) to parse it. The DAG is a thin wrapper around `pipeline/`, which is fully
+  tested, and the demos run the real DAG.
+- **The model's numbers.** Training needs the loaded warehouse. The model's code (features,
+  metrics, models) has unit tests; `docs/model.md` holds one committed run.
+
+### Interview questions this answers
+> **Q: What does your CI run, and what doesn't it?**
+> Lint, formatting, unit and integration tests against a real Postgres service, alert-rule
+> unit tests, and a compose config check, all in a few minutes. The full end-to-end demos are
+> self-checking scripts I run before a release, because they need the whole stack and real
+> hourly runs.
+
+> **Q: Mock the database in tests, or use a real one?**
+> A real one, in a service container. MERGE semantics, constraints and transactions are exactly
+> what goes wrong, and a mock would agree with whatever I assumed. Mocks are for things I can't
+> run: here the CRM API is a local FastAPI app, and a fake `sleep` lets retry tests skip the
+> waiting.
+
+> **Q: How do you stop tests from silently not running?**
+> Print skips with reasons (`pytest -rs`), and in CI turn "dependency missing" from a skip into
+> a failure with a guard test. A green build should mean the tests ran, not that they were
+> skipped.
+
+### Simplifications noted
+- **No deployment step.** A real pipeline would build and push the Airflow image and deploy
+  DAGs on merge. Here "deploy" is `make up`.
+- **No coverage gate.** pytest-cov would be another dependency; the suite's scope is listed per
+  phase above instead.
