@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Learning rebuild of a CRM -> S3 -> warehouse scam-data pipeline, on synthetic data."
 requires-python = ">=3.11"
 dependencies = [
+    "boto3>=1.44.18",
     "fastapi>=0.115",
     "httpx>=0.29.0",
     "requests>=2.34.2",
