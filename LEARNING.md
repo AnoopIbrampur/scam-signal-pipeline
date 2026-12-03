@@ -1259,3 +1259,161 @@ demo now says how many lost records were late arrivals. I didn't drop the check.
   while it runs. Separate metric namespaces would be cleaner; one dashboard is simpler to watch.
 - **Run duration** now comes from `ops.load_runs.started_at`. `airflow dags test` sets a run's
   start date to its logical date, which made the dashboard show a negative duration.
+
+## Phase 9: the scam classifier
+
+**What I built:**
+- `scam_model/features.py`: features read from the star schema, a fixed time-based split.
+- `core.interaction_first_seen`: a point-in-time table, written with every MERGE.
+- `scripts/backfill_first_seen.py`: a mock-only backfill of that table for history.
+- `scam_model/models.py`: logistic regression, LightGBM, Isolation Forest, and a reference
+  score from the generator itself.
+- `scam_model/metrics.py`: PR-AUC, review-queue thresholds, a paired bootstrap.
+- `make train-model`: writes `docs/model.md`. Every number below comes from there.
+- New dependencies: scikit-learn and LightGBM, both named in the spec. No pandas: numpy arrays
+  straight from psycopg are enough, and the disk is nearly full.
+
+**Synthetic labels.** `mock_crm/generate.py` decides who is a scam with a known formula. The
+numbers show how the method behaves, not how well anything would do on real scams.
+
+### The data-engineering finding: the warehouse table was wrong for training
+`core.customer_interactions` keeps each record's **newest** version. That's right for reports
+and wrong for a model that scores an interaction **at first contact**. Later versions rewrite
+two fields:
+- `reported_by_customer`: set when a customer comes back to report the scam. 69% of reported
+  records are scams vs 2.9% overall. It's the label wearing a disguise.
+- `message_length`: grows as a conversation continues. 11.6% of records were updated.
+
+The first model, refusing both, scored only 0.098 PR-AUC against a 0.030 baseline. The fix
+belonged in the pipeline, not the model: **`core.interaction_first_seen`**, the earliest version
+the warehouse ever received.
+- It's written in the same transaction as the MERGE, from the same staging rows.
+- A later version never overwrites it. An *earlier* one does: a reprocess or backfill of an
+  older hour can arrive after a newer one, and "insert if missing" would then keep the wrong
+  version. Four tests pin this, including that order.
+- **History, mock only:** a real API can't serve the past, so in production this table starts
+  the day it ships. The mock's simulated clock can, so `make backfill-first-seen` replays all
+  720 hours. Its self-checks: 100% coverage; for records never updated, first-seen length equals
+  core's (1,223,491 of 1,223,491); 99.76% of captured versions are the true first version. The
+  rest were updated within 5 minutes, before an hourly run could have seen them, which is also
+  what production scoring would have seen.
+
+This is the general lesson: **point-in-time correctness**. Training data must look exactly like
+what the model will see when it scores. Feature stores exist largely to guarantee this.
+
+### Another point-in-time feature, from Phase 5's SCD2 dimension
+"Days since the customer's phone number changed", as of the interaction. The fact table joins
+each interaction to the `dim_customer` version valid at that moment, so the feature can't see
+the future. A test builds a toy history and checks that a change on day 10 doesn't leak into
+an interaction on day 9. It's "first *seen*", not the true change time: we only learn a number
+when the customer contacts us.
+
+### Time-based split, and why random would have lied
+Train on days 1–20, validate on 21–24, test on 25–28. The newest 2 days are left out because
+their labels aren't final: investigations relabel some records about a day later. The windows
+are pinned to the dataset's start, not to "now", so the hourly DAG doesn't move the numbers.
+
+The split surfaced real drift. The scam rate falls from 4.12% (train) to 3.27% (valid) to 3.01%
+(test). A query shows why: within each group the rate is steady (about 6% for accounts under 30
+days old, 2.5% for older ones), but the share of new accounts falls from 51% to 4% as the
+generator's brand-new accounts age. A random split mixes all weeks together and hides this.
+Production has the same shape: you train on the past and score the future.
+
+### Class imbalance (~3–4% scams)
+- **Accuracy is useless:** "never a scam" scores 97%.
+- **ROC-AUC flatters:** the immutable-only model has ROC-AUC 0.70 and PR-AUC 0.098. ROC-AUC
+  rewards ranking the huge pile of legit records against each other.
+- **PR-AUC** (average precision) only asks how clean the flagged list is. Its no-skill baseline
+  is the scam rate (0.030 on test), not 0.5.
+- **Operating points a team can act on**, with thresholds chosen on validation and applied to
+  test:
+  - a review queue that looks at the top 2%: LightGBM catches 34% of scams there, and 60% of
+    what it flags is a scam;
+  - "at least half our flags must be real": 41% of scams caught at 51% precision.
+- **Class weights** (`class_weight="balanced"`, `scale_pos_weight`) didn't help ranking. Both
+  slightly *lowered* PR-AUC (LR 0.381 → 0.368, LightGBM 0.493 → 0.465). They did ruin
+  calibration: the balanced LR's mean score is 0.214 for a 3% event. Weighting moves
+  probabilities, not order. If a team needs real probabilities, don't weight, or recalibrate
+  afterwards.
+
+### Logistic regression first, then LightGBM
+| features | logistic regression | LightGBM |
+|---|---|---|
+| immutable fields only | 0.084 | 0.098 |
+| + first-contact message length | 0.381 | **0.493** |
+
+LightGBM beats LR by +0.112 PR-AUC (95% paired bootstrap interval +0.104 to +0.121), so it's not
+noise. Why: the generator draws scam messages from 40–400 characters and legit ones from
+80–3,000. That's a step, not a slope. Trees find steps; a linear model on log length can only
+draw a smooth curve. Message length carries 87.5% of LightGBM's gain. Always fit the simple
+model first: it sets the bar, and the gap tells you what kind of structure the data has.
+
+**The generator reference** is the generator's own probability formula on the observed inputs
+(0.096). It is not a ceiling: the generator also draws length from the label, outside that
+formula, which is why the real model beats it.
+
+### Leakage ablation
+LightGBM on the immutable fields plus the current-state columns:
+- `message_length` as stored: 0.490, about the same as first-contact length (0.493). Leakage
+  doesn't always inflate a score. Growth mostly lengthens legit conversations, which were
+  already long. It's still unusable: at scoring time no later version exists.
+- `message_length` + `reported_by_customer` as stored: **0.605**. That's what an evaluation
+  that didn't check where its columns came from would have reported.
+
+### Anomaly detection
+Isolation Forest, fit without labels, scores 0.119 PR-AUC: better than chance, far below the
+classifier. Its job isn't to replace the classifier. It's for what labels can't cover yet: a
+new scam pattern that no investigator has labelled, or a source change. In production I'd run
+it alongside, send its top anomalies to the review queue as a separate stream, and watch
+whether they turn into new labels.
+
+### Why not reinforcement learning?
+RL learns a *policy* by acting and getting delayed rewards. Here each interaction is labelled
+scam or not later, independently, and our action (flag for review) doesn't change the
+interaction itself. That's supervised classification. RL would need a simulator or live
+exploration (deliberately letting scams through to learn), and would be slower, harder to debug
+and harder to explain to a fraud team. RL-flavoured ideas come up only around the edges, for
+example a bandit to split review capacity between the classifier's queue and the anomaly queue.
+
+### The 30-second answer
+> "I trained a scam classifier on the pipeline's warehouse, on synthetic data. The interesting
+> part was data engineering: the current-state table had later versions baked in, including a
+> 'customer reported it' flag that's basically the label, so I added a point-in-time first-seen
+> table to the MERGE. With a time-based split and PR-AUC, because scams are about 3%, LightGBM
+> reached 0.49 PR-AUC against a 0.03 baseline, beating logistic regression by 0.11 with a
+> bootstrap interval that excludes zero. Class weights hurt calibration without helping ranking,
+> so I left them out. Isolation Forest runs as a second stream for patterns we have no labels
+> for yet."
+
+### Interview questions this answers
+> **Q: Why PR-AUC and not ROC-AUC?**
+> With rare positives, ROC-AUC is dominated by easy negatives. PR-AUC measures the purity of
+> what you flag, which is what a review team experiences. Baseline = prevalence.
+
+> **Q: How do you handle class imbalance?**
+> First the right metric and threshold (PR-AUC, a capacity-based queue). Then try class weights
+> or resampling, and keep them only if validation PR-AUC improves. Here they didn't, and they
+> broke calibration.
+
+> **Q: What's data leakage, and how did you find it?**
+> Features that wouldn't exist at prediction time. I asked, for each column, "when does it get
+> its value?", measured how often later versions change it, and ran an ablation: the "reported
+> by customer" flag pushes PR-AUC from 0.49 to 0.61 without being usable.
+
+> **Q: Why a time-based split?**
+> Scoring happens on future data, and the population drifts. Here the share of new accounts fell
+> from 51% to 4% over the month. A random split hides that and overstates performance.
+
+> **Q: Logistic regression or gradient boosting?**
+> Start with LR as the bar. Move to boosting when the gap is real (bootstrap interval) and you
+> can explain it: here a step in message length that trees capture and a linear model can't.
+
+### Simplifications noted
+- **One hyperparameter setting per model**, with early stopping. A small search on validation
+  would be the next step. Test is never used to tune.
+- **No calibration step**: the unweighted models' mean score is close to the rate (LightGBM
+  0.031 vs 0.030 on test), but I didn't fit Platt or isotonic scaling.
+- **Labels can still change**: an investigation flips about 3% of updated records' labels, and
+  the hourly DAG keeps merging. Rerunning later can move the 3rd decimal.
+- **No model serving**: training only. Production would score inside the hourly DAG after the
+  MERGE, using exactly the features in `features.py`, and monitor score drift.

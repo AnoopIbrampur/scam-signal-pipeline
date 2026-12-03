@@ -9,7 +9,7 @@ in S3, validates them against a schema contract, loads them incrementally into a
 (watermark + MERGE), models them as a star schema, and monitors freshness and quality. The
 records feed a scam/spam classifier.
 
-**Status:** Phase 8 (mock CRM API → async extractor → S3 raw zone → schema contract → watermark + MERGE into Postgres → star schema, scheduled hourly by an Airflow DAG, with data-quality checks, Prometheus alerts and a Grafana dashboard; both incidents reproduced with self-checking demos). Later phases fill in each stage. `LEARNING.md` explains every
+**Status:** Phase 9 (mock CRM API → async extractor → S3 raw zone → schema contract → watermark + MERGE into Postgres → star schema, scheduled hourly by an Airflow DAG, with data-quality checks, Prometheus alerts and a Grafana dashboard; both incidents reproduced with self-checking demos; a scam classifier trained on point-in-time features). Later phases fill in each stage. `LEARNING.md` explains every
 piece as it is built.
 
 ## Quickstart
@@ -123,6 +123,28 @@ make test-alerts   # promtool: check the rules and run their unit tests
 ```
 
 Dashboard: http://localhost:3000/d/crm-pipeline.
+
+## Scam classifier (synthetic labels)
+
+Scores an interaction at first contact, so it only uses what was known then. The current-state
+table had later versions baked in (including a "customer reported it" flag), so the pipeline now
+also keeps each record's first-seen version (`core.interaction_first_seen`, written with the
+MERGE).
+
+```bash
+make backfill-first-seen   # MOCK-ONLY: fills first_seen for history by replaying the CRM's clock
+make train-model           # time-based split, LR vs LightGBM vs Isolation Forest -> docs/model.md
+```
+
+| test set (scam rate 3.0%) | PR-AUC |
+|---|---|
+| logistic regression | 0.381 |
+| **LightGBM** | **0.493** (+0.112 over LR, 95% bootstrap CI +0.104 .. +0.121) |
+| Isolation Forest, no labels | 0.119 |
+| leaky columns added back (not usable) | 0.605 |
+
+The top-2% review queue catches 34% of scams, and 60% of what it flags is a scam. Full table:
+[docs/model.md](docs/model.md).
 
 ## The two incidents, reproduced
 
