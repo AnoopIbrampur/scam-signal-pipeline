@@ -42,7 +42,8 @@ def evaluate(name: str, y_val: np.ndarray, s_val: np.ndarray, y: np.ndarray, s: 
 
 def row(r: dict) -> str:
     return (
-        f"| {r['name']} | {r['pr_auc']:.3f} | {r['roc_auc']:.3f} | {r['queue_precision']:.2f} /"
+        f"| {r.get('tier', '')} | {r['name']} | {r['pr_auc']:.3f} | {r['roc_auc']:.3f} |"
+        f" {r['queue_precision']:.2f} /"
         f" {r['queue_recall']:.2f} | {r['strict_precision']:.2f} / {r['strict_recall']:.2f} |"
         f" {r['mean_score']:.3f} |"
     )
@@ -63,60 +64,91 @@ def main() -> None:
             f"  n={len(ds):>8,}  scam rate={ds.prevalence:.2%}"
         )
 
-    Xtr, Xva, Xte = (d.select(F.SAFE) for d in (train, valid, test))
     ytr, yva, yte = train.y, valid.y, test.y
     results, scores = [], {}
 
-    def record(name: str, s_val: np.ndarray, s_test: np.ndarray) -> None:
-        scores[name] = s_test
-        results.append(evaluate(name, yva, s_val, yte, s_test))
+    def X(cols: tuple[str, ...]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        return tuple(d.select(cols) for d in (train, valid, test))
+
+    def record(name: str, s_val: np.ndarray, s_test: np.ndarray, tier: str) -> None:
+        scores[(tier[0], name)] = s_test
+        results.append({**evaluate(name, yva, s_val, yte, s_test), "tier": tier})
         print(row(results[-1]))
 
+    def fit_lr(cols: tuple[str, ...], balanced: bool) -> tuple[np.ndarray, np.ndarray]:
+        Xtr, Xva, Xte = X(cols)
+        lr = models.logistic(cols, balanced).fit(Xtr, ytr)
+        return lr.predict_proba(Xva)[:, 1], lr.predict_proba(Xte)[:, 1]
+
+    def fit_gbm(cols: tuple[str, ...], weighted: bool) -> tuple:
+        Xtr, Xva, Xte = X(cols)
+        gbm = models.fit_lightgbm(models.lightgbm(weighted, ytr), Xtr, ytr, Xva, yva)
+        return gbm, gbm.predict_proba(Xva)[:, 1], gbm.predict_proba(Xte)[:, 1]
+
     print(
-        "\n| model | PR-AUC | ROC-AUC | top 2% queue: precision / recall"
-        " | precision>=0.5: precision / recall | mean score |"
+        "\n| features | model | PR-AUC | ROC-AUC | top 2% queue: precision / recall"
+        f" | precision>={MIN_PRECISION}: precision / recall | mean score |"
     )
-    base = np.full(len(yte), train.prevalence)
-    record("no model (constant)", np.full(len(yva), train.prevalence), base)
+    record(
+        "no model (constant)",
+        np.full(len(yva), train.prevalence),
+        np.full(len(yte), train.prevalence),
+        "baseline",
+    )
+
+    # Tier 1: only fields no later version ever changes (what Phase 9 had before first_seen).
+    record("logistic regression", *fit_lr(F.IMMUTABLE, False), "1. immutable fields only")
+    record("LightGBM", *fit_gbm(F.IMMUTABLE, False)[1:], "1. immutable fields only")
+
+    # Tier 2, the real model: + message length AS FIRST SEEN (core.interaction_first_seen).
+    tier = "2. + first-contact message length (the real model)"
     for balanced in (False, True):
-        lr = models.logistic(balanced).fit(Xtr, ytr)
         record(
             f"logistic regression{' (balanced)' if balanced else ''}",
-            lr.predict_proba(Xva)[:, 1],
-            lr.predict_proba(Xte)[:, 1],
+            *fit_lr(F.SAFE, balanced),
+            tier,
         )
-    trees = {}
+    gbm = None
     for weighted in (False, True):
-        gbm = models.fit_lightgbm(models.lightgbm(weighted, ytr, Xtr.shape[1]), Xtr, ytr, Xva, yva)
-        name = f"LightGBM{' (scale_pos_weight)' if weighted else ''}"
-        trees[name] = gbm
-        record(name, gbm.predict_proba(Xva)[:, 1], gbm.predict_proba(Xte)[:, 1])
-    iso = models.isolation_forest(Xtr)
+        model, s_val, s_test = fit_gbm(F.SAFE, weighted)
+        record(f"LightGBM{' (scale_pos_weight)' if weighted else ''}", s_val, s_test, tier)
+        gbm = gbm or model
+    Xtr, Xva, Xte = X(F.SAFE)
+    iso = models.isolation_forest(Xtr, F.SAFE)
     record(
         "Isolation Forest (no labels)",
         models.anomaly_score(iso, Xva),
         models.anomaly_score(iso, Xte),
+        tier,
     )
-    record("oracle: the label generator itself", models.oracle(Xva), models.oracle(Xte))
+    record(
+        "generator reference (not a ceiling)",
+        models.generator_reference(Xva, F.SAFE),
+        models.generator_reference(Xte, F.SAFE),
+        "reference",
+    )
 
-    # Is the best model really better than the baseline? Paired bootstrap on the test rows.
-    diff = M.paired_bootstrap(yte, scores["logistic regression"], scores["LightGBM"])
-    gap = M.paired_bootstrap(yte, scores["LightGBM"], scores["oracle: the label generator itself"])
-    print(f"\nPR-AUC LightGBM - LR: {diff[0]:+.4f} (95% CI {diff[1]:+.4f} .. {diff[2]:+.4f})")
-    print(f"PR-AUC oracle - LightGBM: {gap[0]:+.4f} (95% CI {gap[1]:+.4f} .. {gap[2]:+.4f})")
+    # Is LightGBM really better than logistic regression? Paired bootstrap on the test rows.
+    diff = M.paired_bootstrap(yte, scores[("2", "logistic regression")], scores[("2", "LightGBM")])
+    lift = M.paired_bootstrap(yte, scores[("1", "LightGBM")], scores[("2", "LightGBM")])
+    print(
+        f"\nPR-AUC LightGBM - LR (real model): {diff[0]:+.4f}"
+        f" (95% CI {diff[1]:+.4f} .. {diff[2]:+.4f})"
+    )
+    print(
+        f"PR-AUC first-contact length lift: {lift[0]:+.4f}"
+        f" (95% CI {lift[1]:+.4f} .. {lift[2]:+.4f})"
+    )
 
-    # Leakage ablation: what the "after first contact" columns would do to the scores.
-    print("\nLeakage ablation (LightGBM, NOT a usable model):")
+    # Tier 3, leakage ablation: CURRENT-STATE columns (as core stores them) instead.
+    print("\nTier 3, leakage ablation (LightGBM, NOT achievable when scoring):")
     ablation = []
-    for extra in (("message_length",), ("reported_by_customer",), F.LEAKY):
-        cols = F.SAFE + extra
-        Xa, Xav, Xat = (d.select(cols) for d in (train, valid, test))
-        gbm = models.fit_lightgbm(models.lightgbm(False, ytr, len(cols)), Xa, ytr, Xav, yva)
-        ap = M.pr_auc(yte, gbm.predict_proba(Xat)[:, 1])
-        ablation.append((" + ".join(extra), ap))
-        print(f"  + {' + '.join(extra):<38} PR-AUC {ap:.3f}")
+    for extra in (("message_length",), ("message_length", "reported_by_customer")):
+        _, _, s_test = fit_gbm(F.IMMUTABLE + extra, False)
+        ap = M.pr_auc(yte, s_test)
+        ablation.append((" + ".join(f"{c} (current state)" for c in extra), ap))
+        print(f"  immutable + {ablation[-1][0]:<60} PR-AUC {ap:.3f}")
 
-    gbm = trees["LightGBM"]
     importance = sorted(
         zip(F.SAFE, gbm.booster_.feature_importance("gain"), strict=True), key=lambda kv: -kv[1]
     )
@@ -125,7 +157,7 @@ def main() -> None:
         (train, valid, test),
         results,
         diff,
-        gap,
+        lift,
         ablation,
         importance,
         gbm.best_iteration_,
@@ -133,7 +165,7 @@ def main() -> None:
     )
 
 
-def write_doc(split, sets, results, diff, gap, ablation, importance, n_trees, seconds) -> None:  # noqa: ANN001
+def write_doc(split, sets, results, diff, lift, ablation, importance, n_trees, seconds) -> None:  # noqa: ANN001
     train, valid, test = sets
     total = sum(v for _, v in importance)
     lines = [
@@ -157,18 +189,19 @@ def write_doc(split, sets, results, diff, gap, ablation, importance, n_trees, se
     lines += [
         "",
         'Test-set results. Thresholds were chosen on validation. "Top 2% queue" flags the 2% '
-        'highest scores; "precision>=0.5" uses the lowest threshold that kept validation '
-        "precision at 0.5 or more.",
+        f'highest scores; "precision>={MIN_PRECISION}" uses the lowest threshold that kept'
+        f" validation precision at {MIN_PRECISION} or more.",
         "",
-        "| model | PR-AUC | ROC-AUC | top 2% queue: precision / recall"
-        " | precision>=0.5: precision / recall | mean score |",
-        "|---|---|---|---|---|---|",
+        "| features | model | PR-AUC | ROC-AUC | top 2% queue: precision / recall"
+        f" | precision>={MIN_PRECISION}: precision / recall | mean score |",
+        "|---|---|---|---|---|---|---|",
         *[row(r) for r in results],
         "",
         f"- Test scam rate: {test.prevalence:.2%}. That is the PR-AUC of a model with no skill.",
         f"- PR-AUC, LightGBM minus logistic regression: **{diff[0]:+.4f}** "
         f"(95% paired bootstrap interval {diff[1]:+.4f} .. {diff[2]:+.4f}).",
-        f"- PR-AUC, oracle minus LightGBM: {gap[0]:+.4f} ({gap[1]:+.4f} .. {gap[2]:+.4f}).",
+        f"- PR-AUC gained by adding first-contact message length (LightGBM, tier 2 minus tier 1):"
+        f" {lift[0]:+.4f} ({lift[1]:+.4f} .. {lift[2]:+.4f}).",
         f"- LightGBM stopped at {n_trees} trees (early stopping on validation PR-AUC).",
         "",
         "LightGBM feature importance (share of total gain):",
@@ -177,10 +210,11 @@ def write_doc(split, sets, results, diff, gap, ablation, importance, n_trees, se
         "|---|---|",
         *[f"| {k} | {v / total:.1%} |" for k, v in importance],
         "",
-        "Leakage ablation: LightGBM with columns that change AFTER first contact added back. "
-        "These scores are not achievable when scoring a new interaction.",
+        "Tier 3, leakage ablation: LightGBM on the immutable fields plus columns AS THE "
+        "CURRENT-STATE TABLE STORES THEM (after later versions). "
+        "Not achievable when scoring a new interaction.",
         "",
-        "| added column(s) | PR-AUC |",
+        "| immutable fields + | PR-AUC |",
         "|---|---|",
         *[f"| {a} | {ap:.3f} |" for a, ap in ablation],
         "",

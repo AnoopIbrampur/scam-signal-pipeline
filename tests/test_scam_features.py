@@ -26,12 +26,14 @@ def test_split_windows_are_in_order_with_no_overlap():
 
 
 def test_encode_maps_categories_and_keeps_missing_as_nan():
-    row = ("rec_1", T0, "sms", "west", 7, 2, 3, 1, 12, None, 150, 0, 1)
-    unknown = ("rec_2", T0, "fax", "mars", 7, 2, 0, 0, 1, 2.5, 99, 1, 0)
+    row = ("rec_1", T0, "sms", "west", 7, 2, 3, 1, 12, None, 140, 150, 0, 1)
+    unknown = ("rec_2", T0, "fax", "mars", 7, 2, 0, 0, 1, 2.5, None, 99, 1, 0)
     ds = F.encode([row, unknown])
     assert ds.select(("channel", "region")).tolist() == [[3, 4], [-1, -1]]
     assert np.isnan(ds.select(("days_since_phone_change",))[0, 0])
     assert ds.select(("days_since_phone_change",))[1, 0] == 2.5
+    assert ds.select(("message_length_first",))[0, 0] == 140
+    assert np.isnan(ds.select(("message_length_first",))[1, 0])
     assert ds.y.tolist() == [1, 0]
     assert ds.prevalence == 0.5
 
@@ -56,9 +58,11 @@ def test_phone_change_feature_only_uses_the_past(conn):  # noqa: F811
     _insert(conn, "rec_c", "+1-000-000-0002", T0 + timedelta(days=10))
     _insert(conn, "rec_d", "+1-000-000-0002", T0 + timedelta(days=13))
     star.build_star(conn)
-    ds = F.load(conn, T0, T0 + timedelta(days=30))
+    ds = F.load(conn, T0, T0 + timedelta(days=30), min_coverage=0)
     days = ds.select(("days_since_phone_change",))[:, 0]
     assert np.isnan(days[0]) and np.isnan(days[1])  # the future change doesn't leak backwards
     assert days[2] == 0.0  # first sighting of the new number
     assert days[3] == pytest.approx(3.0)
     assert F.timeline_start(conn) == T0 + timedelta(days=1)
+    with pytest.raises(RuntimeError, match="backfill-first-seen"):
+        F.load(conn, T0, T0 + timedelta(days=30))  # first_seen empty: refuse, don't fall back

@@ -8,10 +8,13 @@ record, and later versions change two fields (measured on the loaded warehouse, 
                           records are scams vs 2.9% overall. It's the label wearing a disguise.
     message_length        grows as a conversation continues (11.6% of records were updated).
 
-Neither is safe as stored, and the raw history that would recover first-contact values isn't
-kept long enough here. So they're excluded from the real model and used only in a clearly
-labelled leakage ablation. (In production: log the features at scoring time, or keep a
-point-in-time feature table, so training sees exactly what scoring saw.)
+Neither is safe as stored. The fix is a point-in-time table, core.interaction_first_seen: the
+earliest version the warehouse received, written with every MERGE (for history, backfilled by
+replaying the mock's clock: mock-only, see scripts/backfill_first_seen.py). The model uses
+`message_length_first` from there. The current-state columns appear only in a clearly
+labelled leakage ablation. `reported_by_customer` stays out of every real model even at first
+contact: in this synthetic data it's set at creation with a 0.20 vs 0.004 split, a label proxy
+no real CRM would hand you at the moment of contact.
 
 Point-in-time feature from the SCD2 customer dimension (Phase 5): days since the customer's
 current phone number was first seen, as of the interaction. The fact table already joins each
@@ -32,7 +35,10 @@ REGIONS = ("northeast", "southeast", "midwest", "southwest", "west", "northwest"
 # Known at first contact and never rewritten by later versions.
 CATEGORICAL = ("channel", "region", "hour", "dow")
 NUMERIC = ("num_links", "contains_payment_request", "account_age_days", "days_since_phone_change")
-SAFE = CATEGORICAL + NUMERIC
+IMMUTABLE = CATEGORICAL + NUMERIC
+# As first seen (core.interaction_first_seen): known at first contact.
+FIRST_CONTACT = ("message_length_first",)
+SAFE = IMMUTABLE + FIRST_CONTACT
 # Changed after first contact (see the module docstring): leakage ablation only.
 LEAKY = ("message_length", "reported_by_customer")
 
@@ -49,6 +55,7 @@ SELECT f.record_id,
        CASE WHEN dc.version > 1                     -- version 1 = the first number we saw
             THEN EXTRACT(EPOCH FROM f.created_at - dc.valid_from) / 86400.0 END
                                                             AS days_since_phone_change,
+       fs.message_length                                    AS message_length_first,
        f.message_length,
        f.reported_by_customer,
        f.is_scam
@@ -56,6 +63,7 @@ FROM star.fact_customer_interaction f
 JOIN star.dim_channel  ch ON ch.channel_key  = f.channel_key
 JOIN star.dim_region   rg ON rg.region_key   = f.region_key
 JOIN star.dim_customer dc ON dc.customer_key = f.customer_key
+LEFT JOIN core.interaction_first_seen fs ON fs.record_id = f.record_id
 WHERE f.created_at >= %(start)s AND f.created_at < %(end)s
 ORDER BY f.created_at, f.record_id
 """
@@ -101,6 +109,7 @@ def encode(rows: list[tuple]) -> Dataset:
             pay,
             age,
             days,
+            length_first,
             length,
             reported,
             scam,
@@ -114,6 +123,7 @@ def encode(rows: list[tuple]) -> Dataset:
             pay,
             age,
             np.nan if days is None else float(days),
+            np.nan if length_first is None else length_first,
             length,
             reported,
         )
@@ -122,10 +132,19 @@ def encode(rows: list[tuple]) -> Dataset:
     return Dataset(X, y, created, columns)
 
 
-def load(conn: psycopg.Connection, start: datetime, end: datetime) -> Dataset:
+def load(
+    conn: psycopg.Connection, start: datetime, end: datetime, min_coverage: float = 0.99
+) -> Dataset:
     with conn.cursor() as cur:
         cur.execute(QUERY, {"start": start, "end": end})
-        return encode(cur.fetchall())
+        ds = encode(cur.fetchall())
+    covered = float(np.mean(~np.isnan(ds.select(FIRST_CONTACT)[:, 0]))) if len(ds) else 1.0
+    if covered < min_coverage:
+        raise RuntimeError(
+            f"core.interaction_first_seen covers {covered:.1%} of {start:%Y-%m-%d}..{end:%Y-%m-%d}"
+            f" (need {min_coverage:.0%}). Run `make backfill-first-seen` (mock only) first."
+        )
+    return ds
 
 
 # ---------------------------------------------------------------- time-based split

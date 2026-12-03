@@ -1,13 +1,15 @@
-"""The models compared in Phase 9. Each takes the SAFE feature matrix (see features.py).
+"""The models compared in Phase 9. Each takes a feature matrix whose columns are named by a tuple
+of feature names (see features.py); categoricals come first.
 
 - Logistic regression: the baseline you should always try first. Linear in its inputs, so it
-  gets smooth transforms (log of account age, log of days since a phone change) and one-hot
-  categoricals. Fast, explainable (one weight per feature), easy to monitor.
+  gets smooth transforms (log of account age, log of message length, log of days since a phone
+  change) and one-hot categoricals. Fast, explainable (one weight per feature), easy to monitor.
 - LightGBM: gradient-boosted trees. Finds thresholds ("account younger than ~30 days") and
-  interactions by itself, handles missing values natively (no phone change = NaN).
-- The oracle: the synthetic generator's own scam probability (mock_crm/generate.py) on the same
-  observed inputs. Real projects never have this. Here it shows the ceiling, and keeps the
-  comparison honest: no model can beat the process that made the labels.
+  interactions by itself, and handles missing values natively (no phone change = NaN).
+- The generator reference: the synthetic generator's own scam probability
+  (mock_crm/generate.py) on the same observed inputs. Real projects never have this. It is a
+  reference, NOT a ceiling: the generator also draws message length from the label, which its
+  probability function doesn't include, so a model using message length can beat it.
 - Isolation Forest: unsupervised anomaly detection. Never sees a label.
 """
 
@@ -22,45 +24,51 @@ from sklearn.pipeline import Pipeline, make_pipeline
 from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, StandardScaler
 
 from mock_crm.generate import scam_probability
-from scam_model.features import CATEGORICAL, CHANNELS, NUMERIC, REGIONS, SAFE
+from scam_model.features import CATEGORICAL, CHANNELS, REGIONS
 
-N_CAT = len(CATEGORICAL)
 SEED = 42
+N_CAT = len(CATEGORICAL)
+LOG = {"account_age_days", "message_length_first", "message_length"}
 
 
-def _linear_inputs(X: np.ndarray) -> np.ndarray:
-    """SAFE columns -> categoricals (unchanged) + numeric columns a linear model can use."""
-    cat = X[:, :N_CAT]
-    links, pay, age, days = (X[:, N_CAT + i] for i in range(len(NUMERIC)))
-    changed = ~np.isnan(days)
-    return np.column_stack(
-        [
-            cat,
-            links,
-            pay,
-            np.log1p(age),
-            changed.astype(float),
-            np.where(changed, np.log1p(np.nan_to_num(days)), 0.0),
-        ]
-    )
+def _linear_inputs(X: np.ndarray, columns: tuple[str, ...]) -> np.ndarray:
+    """Named columns -> categoricals (unchanged) + numeric columns a linear model can use."""
+    assert columns[:N_CAT] == CATEGORICAL
+    out = [X[:, :N_CAT]]
+    for i, name in enumerate(columns[N_CAT:], start=N_CAT):
+        col = X[:, i]
+        if name == "days_since_phone_change":  # NaN = never changed: flag + log(days)
+            changed = ~np.isnan(col)
+            out += [changed.astype(float), np.where(changed, np.log1p(np.nan_to_num(col)), 0.0)]
+        elif name in LOG:
+            out.append(np.log1p(col))
+        else:
+            out.append(col)
+    return np.column_stack(out)
 
 
-def _encoder() -> Pipeline:
-    columns = ColumnTransformer(
+def _n_linear_numeric(columns: tuple[str, ...]) -> int:
+    return sum(2 if c == "days_since_phone_change" else 1 for c in columns[N_CAT:])
+
+
+def _encoder(columns: tuple[str, ...]) -> Pipeline:
+    n_num = _n_linear_numeric(columns)
+    encode = ColumnTransformer(
         [
             ("cat", OneHotEncoder(handle_unknown="ignore"), list(range(N_CAT))),
-            ("num", StandardScaler(), list(range(N_CAT, N_CAT + 5))),
+            ("num", StandardScaler(), list(range(N_CAT, N_CAT + n_num))),
         ]
     )
-    return make_pipeline(FunctionTransformer(_linear_inputs), columns)
+    prep = FunctionTransformer(_linear_inputs, kw_args={"columns": columns})
+    return make_pipeline(prep, encode)
 
 
-def logistic(balanced: bool) -> Pipeline:
+def logistic(columns: tuple[str, ...], balanced: bool) -> Pipeline:
     clf = LogisticRegression(max_iter=2000, class_weight="balanced" if balanced else None)
-    return make_pipeline(_encoder(), clf)
+    return make_pipeline(_encoder(columns), clf)
 
 
-def lightgbm(weighted: bool, y_train: np.ndarray, n_features: int) -> LGBMClassifier:
+def lightgbm(weighted: bool, y_train: np.ndarray) -> LGBMClassifier:
     pos = max(int(y_train.sum()), 1)
     return LGBMClassifier(
         n_estimators=2000,  # upper bound; early stopping on validation picks the real number
@@ -86,7 +94,8 @@ def fit_lightgbm(
     model.fit(
         X,
         y,
-        eval_set=[(X_valid, y_valid)],
+        eval_X=(X_valid,),
+        eval_y=(y_valid,),
         eval_metric="average_precision",
         categorical_feature=list(range(N_CAT)),
         callbacks=[early_stopping(100, verbose=False), log_evaluation(0)],
@@ -94,29 +103,44 @@ def fit_lightgbm(
     return model
 
 
-def oracle(X: np.ndarray) -> np.ndarray:
+def generator_reference(X: np.ndarray, columns: tuple[str, ...]) -> np.ndarray:
     """The label generator's probability on what we observed (first-seen phone, not true)."""
+    idx = {
+        c: columns.index(c)
+        for c in (
+            "channel",
+            "region",
+            "num_links",
+            "contains_payment_request",
+            "account_age_days",
+            "days_since_phone_change",
+        )
+    }
     out = np.empty(len(X))
     for i, row in enumerate(X):
-        channel, region = CHANNELS[int(row[0])], REGIONS[int(row[1])]
-        links, pay, age, days = row[N_CAT : N_CAT + 4]
+        ch, rg = int(row[idx["channel"]]), int(row[idx["region"]])
+        days = row[idx["days_since_phone_change"]]
         out[i] = scam_probability(
-            channel, region, int(links), int(pay), int(age), None if np.isnan(days) else days
+            CHANNELS[ch] if ch >= 0 else "unknown",  # -1 must not wrap to the last category
+            REGIONS[rg] if rg >= 0 else "unknown",
+            int(row[idx["num_links"]]),
+            int(row[idx["contains_payment_request"]]),
+            int(row[idx["account_age_days"]]),
+            None if np.isnan(days) else float(days),
         )
     return out
 
 
-def isolation_forest(X_train: np.ndarray, sample: int = 200_000) -> Pipeline:
+def isolation_forest(
+    X_train: np.ndarray, columns: tuple[str, ...], sample: int = 200_000
+) -> Pipeline:
     """Fit on (a sample of) train, labels unused. Higher score = more unusual."""
     rng = np.random.default_rng(SEED)
     idx = rng.choice(len(X_train), min(sample, len(X_train)), replace=False)
-    model = make_pipeline(_encoder(), IsolationForest(n_estimators=200, random_state=SEED))
+    model = make_pipeline(_encoder(columns), IsolationForest(n_estimators=200, random_state=SEED))
     model.fit(X_train[idx])
     return model
 
 
 def anomaly_score(model: Pipeline, X: np.ndarray) -> np.ndarray:
     return -model.score_samples(X)
-
-
-assert SAFE[:N_CAT] == CATEGORICAL  # the column order the code above relies on
