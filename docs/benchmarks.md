@@ -137,7 +137,7 @@ timestamp rather than converting every row to a date. The star still won every q
   numbers were unstable without it.)
 - **Work done once instead of on every query.** Query 05 needs each customer's phone history. The
   flat version rebuilds it with window functions over every row, every time (~2.9 s). The star
-  stores it in `dim_customer` (SCD type 2), built once per run as part of the ~16–19 s star build.
+  stores it in `dim_customer` (SCD type 2), built once per run as part of the star build (15–20 s across our runs).
 
 Where this would shrink: Snowflake and other columnar warehouses read only the columns a query
 touches and run expressions vectorised, so a flat wide table is often about as fast there. An

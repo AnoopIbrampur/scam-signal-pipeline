@@ -661,3 +661,160 @@ Both knobs are configurable by env var: `LOOKBACK_MINUTES` (default 15) and
 - `make load` with today's clock on hours that are days old shows "updated 0": the API only shows
   current versions, so old hours run late already see each record's final version. The benchmark
   drives the mock's clock so every run sees the API as it was 5 minutes after its hour.
+
+---
+
+## Phase 5: the star schema
+
+Code: `sql/star/*.sql` (run in order), `pipeline/star.py` (runner + swap), business queries in
+`sql/examples/`, flat equivalents in `sql/benchmark/raw/`. Tests: `tests/test_star.py`.
+Try it: `make star`, then `make psql` and paste a query from `sql/examples/`.
+
+### What a star schema is
+- A **fact table** holds events, one row per thing that happened, with numbers you add up
+  (measures) and keys pointing at dimensions.
+- **Dimension tables** hold descriptions: who, what, where, when.
+- Drawn out, the fact sits in the middle with dimensions around it, hence "star".
+
+```
+              dim_date      dim_time
+                  \            /
+dim_customer ── fact_customer_interaction ── dim_channel
+ (SCD type 2)     /            \
+            dim_agent        dim_region
+```
+Business teams ask questions like "scam rate (measure) by channel (dimension) per week
+(dimension)". In a star that's always the same shape: scan the fact, join the dimensions you
+need, group by their columns.
+
+### Decisions
+**Grain = one row per interaction (`record_id`), its current version.** Decide the grain first;
+everything else follows from it. `record_id` stays in the fact as a *degenerate dimension* (an
+ID with no table of its own), handy for drilling back to the source.
+
+**Measures:** `message_length`, `num_links`, `account_age_days`, and the flags
+`contains_payment_request`, `reported_by_customer`, `is_scam`, stored as 0/1 integers so
+`SUM(is_scam)` counts scams and `AVG(is_scam)` is the scam rate.
+
+**Surrogate keys.** Facts point at dimensions with integer keys, not the source's text IDs:
+smaller rows, faster joins, and they make SCD2 possible (one customer, several versions, each
+with its own key). Keys are a **hash of the natural key** (`ops.hash_key('customer|cus_…|2')`), so
+rebuilding gives the *same* keys every time (`test_rebuild_keeps_surrogate_keys_stable`).
+Numbering rows 1, 2, 3 would reshuffle whenever a new customer appeared. Exceptions:
+`date_key` is a readable "smart key" (`20261203`), and the 4 channels get fixed keys 1–4.
+
+**Unknown member (-1).** Every dimension has a row with key -1. A fact whose lookup fails gets -1
+instead of being dropped, and a test asserts that never happens with good data. Dropping it
+would make totals silently disagree between reports.
+
+**Attributes the source doesn't have.** `dim_channel.is_real_time`, `dim_time.day_part`,
+`dim_date.week_start` / `is_weekend`. Defined once, every team uses the same definition of
+"weekend" or "evening".
+
+### Slowly changing dimensions (SCD)
+What do you do when a dimension attribute changes, e.g. a customer's phone number?
+| Type | What it does | When |
+|---|---|---|
+| 0 | never change it | values that can't change (date of birth) |
+| **1** | overwrite: only the latest value exists | corrections; history doesn't matter |
+| **2** | add a new row with `valid_from` / `valid_to`; facts point at the version valid then | history matters |
+| 3 | keep "current" and "previous" columns | rarely; only one step of history |
+
+**Decision: type 2 on `customer_phone`, type 1 on `account_created_date`.** For fraud, the phone
+history is the point: "which number was on the account when the scam happened?", and **a contact
+soon after a phone change is a classic account-takeover sign**. To make this real, the mock CRM
+now changes the phone number of ~3% of customers partway through the timeline (and, in the
+synthetic ground truth, scams are more likely in the week after a change). The account creation
+date has only one true value, so type 1.
+
+How the type-2 rows are built (`sql/star/06_dim_customer.sql`): the CRM only reveals phone numbers
+on interactions, so the history is derived from them with **gaps and islands**. Sort each
+customer's interactions by time, mark where the phone differs from the previous one, and a
+running sum of those marks numbers the versions. Each version gets `valid_from` (first seen),
+`valid_to` (next version's start, or infinity) and `is_current`. The fact joins on the range:
+`created_at >= valid_from AND created_at < valid_to`. A test changes that join to "current version
+only" and the SCD2 test fails, as it should. Limitation: `valid_from` is when we *first saw* the
+new number, not when it actually changed; a real CRM's customer table would give the true time.
+
+> **Q: SCD type 1 vs type 2?**
+> Type 1 overwrites, so you only know the current value. Simple, but old reports change when you
+> rerun them. Type 2 adds a new row per change with a validity range, and facts point at the
+> version valid at the time, so history is preserved and reports are reproducible. Use type 2
+> when the attribute's history matters to the analysis, like a customer's phone number in fraud
+> work.
+
+### dbt or plain SQL? Plain SQL (decision)
+dbt would give: `ref()` to work out build order automatically, built-in tests (unique, not null,
+relationships), generated docs and lineage, incremental models, and separate dev/prod targets.
+For **seven tables with an obvious order**, numbered SQL files plus a ~30-line runner do the job,
+with nothing extra to install or learn, and the SQL is exactly what runs. The tests dbt would give
+us (unique keys, no orphan facts, valid SCD ranges) are pytest tests here.
+
+I'd switch to dbt when there are many models and several people editing them, when build order
+stops being obvious, or when we want incremental models and generated documentation. The SQL would
+move over almost unchanged (`star_next.dim_date` becomes `{{ ref('dim_date') }}`).
+
+> **Q: Why use (or not use) dbt?**
+> dbt adds dependency ordering, tests, docs and incremental builds on top of SQL. It's worth it
+> once a project has many models and contributors. For a handful of tables, plain SQL files keep it
+> simpler. The modelling, not the tool, is the hard part.
+
+### Rebuild strategy: full rebuild + atomic swap
+Every run rebuilds all dimensions and the fact into a scratch schema `star_next`, then in one tiny
+transaction drops `star` and renames `star_next` to `star`. Readers see either the complete old
+model or the complete new one, never a half-built one. A test breaks the fact SQL and checks the
+old `star` is still there. (Snowflake has a command made for this: `ALTER TABLE … SWAP WITH`.)
+- **Cost: 15–20 s for 1.36M facts** across our runs. That's fine for an hourly job, and always
+  consistent (no incremental state to drift).
+- At 100x the data you'd make the fact **incremental**: only insert/update facts for records the
+  MERGE touched, using `_last_loaded_at`. Dimensions usually stay cheap enough to rebuild.
+
+### Business queries (`sql/examples/`)
+1. Weekly scam rate by channel (fraud team trend).
+2. Top risky regions over the last 7 days, minimum 1,000 contacts (risk team).
+3. Agents who handled the most scam contacts in the last 7 days (support ops).
+4. Scam rate by time of day × real-time vs async channels.
+5. Scam rate soon after a phone change: **9.15% within 7 days of a change vs 3.73% with no change
+   seen**. That's the account-takeover pattern planted in the synthetic data, visible only because
+   `dim_customer` keeps history.
+
+### Flat table vs star schema: measured (`docs/benchmarks.md`)
+| question | flat (ms) | star (ms) |
+|---|---:|---:|
+| weekly scam rate by channel | 1,102 | 237 |
+| top risky regions | 480 | 99 |
+| agents with most scam contacts | 430 | 105 |
+| by day part × channel type | 688 | 198 |
+| scams after phone change | 2,851 | 727 |
+
+Both sides return identical answers (checked every run). The star was 3.5–4.8x faster here, and
+`EXPLAIN ANALYZE` says why, honestly:
+- **Narrower rows:** 205 MB fact vs 314 MB flat. Integer keys instead of repeated text.
+- **Real columns beat per-row expressions:** grouping by `date_trunc('week', created_at)` gave the
+  planner no statistics, so it chose a single-threaded sort that spilled to disk. Grouping by
+  `dim_date.week_start` got a parallel in-memory hash aggregate.
+- **Work done once:** the phone history is computed in the build instead of in every query.
+- **Measuring gotcha:** before `VACUUM ANALYZE`, the flat weekly query happened to get a fast plan
+  (215 ms); after it, a slow one (1.1 s). The benchmark now vacuums first so runs are comparable.
+  Lesson: check the plan before believing a timing.
+
+**Where the gap would shrink:** in Snowflake (columnar, vectorised), a flat wide table only reads
+the columns a query needs, so it's often nearly as fast. That's why some teams use "one big table"
+models there. The lasting reasons for a star are modelling ones: shared definitions, extra
+attributes, and history.
+
+> **Q: Star schema vs one big flat table vs normalised (3NF)?**
+> 3NF is for applications writing data: no duplication, many small tables, lots of joins to read.
+> A star is for analytics: one fact per business process plus a few wide dimensions. Easy for BI
+> tools, consistent definitions, SCD history. One big table is fastest to query in columnar
+> warehouses but duplicates attributes and makes history and consistency harder. In my project the
+> star was 3.5–4.8x faster in Postgres, mostly from narrower rows and precomputed attributes.
+
+### Simplifications noted
+- The star is rebuilt in full every run (fine at 1.36M rows; incremental at larger scale).
+- Dates and hours are UTC. A real business might want local time per region, which would be an
+  extra attribute on the fact or a region-timezone mapping.
+- `dim_agent` has only first/last seen; a real one would carry team, site and hire date from an HR
+  system.
+- The fact keeps only each interaction's current version. Questions like "how often are labels
+  corrected?" would need a separate history fact (or SCD2 on the fact).

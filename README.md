@@ -9,7 +9,7 @@ in S3, validates them against a schema contract, loads them incrementally into a
 (watermark + MERGE), models them as a star schema, and monitors freshness and quality. The
 records feed a scam/spam classifier.
 
-**Status:** Phase 4 (mock CRM API → async extractor → S3 raw zone → schema contract → watermark + MERGE into Postgres). Later phases fill in each stage. `LEARNING.md` explains every
+**Status:** Phase 4 (mock CRM API → async extractor → S3 raw zone → schema contract → watermark + MERGE into Postgres → star schema). Later phases fill in each stage. `LEARNING.md` explains every
 piece as it is built.
 
 ## Quickstart
@@ -72,3 +72,12 @@ make state                                 # watermark + last runs
 make reprocess HOUR=2026-12-01T03:00Z      # redo an hour from S3 only
 make benchmark-load                        # incremental vs full reload (docs/benchmarks.md)
 ```
+
+## Star schema
+
+```bash
+make star                # rebuild dims + fact from core, atomic swap
+make benchmark-queries   # flat table vs star, same answers checked (docs/benchmarks.md)
+```
+
+Business queries live in `sql/examples/`.
