@@ -9,7 +9,7 @@ in S3, validates them against a schema contract, loads them incrementally into a
 (watermark + MERGE), models them as a star schema, and monitors freshness and quality. The
 records feed a scam/spam classifier.
 
-**Status:** Phase 7 (mock CRM API → async extractor → S3 raw zone → schema contract → watermark + MERGE into Postgres → star schema, scheduled hourly by an Airflow DAG, with data-quality checks, Prometheus alerts and a Grafana dashboard). Later phases fill in each stage. `LEARNING.md` explains every
+**Status:** Phase 8 (mock CRM API → async extractor → S3 raw zone → schema contract → watermark + MERGE into Postgres → star schema, scheduled hourly by an Airflow DAG, with data-quality checks, Prometheus alerts and a Grafana dashboard; both incidents reproduced with self-checking demos). Later phases fill in each stage. `LEARNING.md` explains every
 piece as it is built.
 
 ## Quickstart
@@ -120,7 +120,27 @@ scraped at `/metrics`. Alert rules live in `monitoring/prometheus/rules/crm.yml`
 make test-alerts   # promtool: check the rules and run their unit tests
 ```
 
-Dashboard: http://localhost:3000/d/crm-pipeline. Below, the freshness alert firing during a live
-run (mock CRM clock moved 3 hours ahead):
+Dashboard: http://localhost:3000/d/crm-pipeline.
 
-![Grafana dashboard with the freshness alert firing](docs/images/grafana-freshness-alert.jpg)
+## The two incidents, reproduced
+
+Reproductions on synthetic data, not the original company's code or data. Each demo runs real
+Airflow runs against a sandbox warehouse (`warehouse_demo`, bucket `raw-demo`), checks its own
+results, exits non-zero if any check fails, and proves the main warehouse wasn't touched.
+
+```bash
+make demo-silent-failure   # ~5 min: green DAG, stale data. Buggy vs fixed, same 3-hour outage
+make demo-schema-drift     # ~3 min: unannounced format change. Fail loudly, fix, reprocess from S3
+```
+
+| | result (from the committed demo output) |
+|---|---|
+| silent failure, buggy code | 3 green runs during the outage; watermark jumped to the end of it; **6,619 of 12,505 records lost (53%)** |
+| silent failure, fixed code | 3 red runs; watermark held; first run after the outage caught up; **0 lost**, row-for-row equal to the API |
+| freshness alert | `CrmDataFreshnessLagHigh` firing 75 s after the third empty run (data lag 3.08 h, watermark lag 5 min) |
+| schema drift | 100% of v2 records rejected → runs failed, 0 bad rows loaded; reprocessed from S3 with **0 API calls**; 0 duplicates after re-running an hour |
+
+Postmortems: [docs/incidents/01-silent-failure.md](docs/incidents/01-silent-failure.md),
+[docs/incidents/02-schema-drift.md](docs/incidents/02-schema-drift.md).
+
+![Grafana during the silent-failure demo: freshness alert firing, every Airflow run green](docs/images/grafana-silent-failure-demo.jpg)
