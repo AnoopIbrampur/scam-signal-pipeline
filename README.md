@@ -9,7 +9,7 @@ in S3, validates them against a schema contract, loads them incrementally into a
 (watermark + MERGE), models them as a star schema, and monitors freshness and quality. The
 records feed a scam/spam classifier.
 
-**Status:** Phase 0 (skeleton). Later phases fill in each stage. `LEARNING.md` explains every
+**Status:** Phase 1 (mock CRM API with 2M synthetic records). Later phases fill in each stage. `LEARNING.md` explains every
 piece as it is built.
 
 ## Quickstart
@@ -43,4 +43,14 @@ scripts/      benchmarks and demo drivers
 tests/        pytest
 docs/         benchmarks, incident postmortems, interview notes
 docker/       Dockerfiles and init files
+```
+
+## Mock CRM API
+
+```bash
+curl "localhost:8000/customers?updated_since=2026-12-01T00:00:00Z&limit=2"
+curl localhost:8000/admin/state                      # chaos settings, clock, request counts
+curl -X POST localhost:8000/admin/config -H 'content-type: application/json' -d '{"schema_version": 2}'
+curl -X POST localhost:8000/admin/clock  -H 'content-type: application/json' -d '{"advance_minutes": 60}'
+curl -X POST localhost:8000/admin/reset
 ```

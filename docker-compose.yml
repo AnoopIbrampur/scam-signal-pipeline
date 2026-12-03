@@ -55,10 +55,23 @@ services:
   mock-crm:
     build: { context: ., dockerfile: docker/mock_crm.Dockerfile }
     ports: ["8000:8000"]
-    volumes: ["./mock_crm:/app/mock_crm"]
+    environment:
+      CRM_DB_PATH: /data/crm.sqlite
+      CRM_SIZE: ${CRM_SIZE:-2000000}   # `CRM_SIZE=20000 make up` for a quick dev dataset
+      # Realistic misbehaviour by default; demos change these via POST /admin/config.
+      FAIL_RATE: ${FAIL_RATE:-0.02}
+      RATE_LIMIT_RPS: ${RATE_LIMIT_RPS:-50}
+      RATE_LIMIT_BURST: ${RATE_LIMIT_BURST:-20}
+      LATENCY_MS: ${LATENCY_MS:-0}
+      SCHEMA_VERSION: ${SCHEMA_VERSION:-1}
+      RETURN_EMPTY_ON_ERROR: ${RETURN_EMPTY_ON_ERROR:-0}
+    volumes:
+      - ./mock_crm:/app/mock_crm
+      - crmdata:/data
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 5s
+      start_period: 300s   # first start generates the dataset (~1 min for 2M records)
       retries: 20
 
   airflow:
@@ -119,5 +132,6 @@ services:
       retries: 20
 
 volumes:
+  crmdata:
   pgdata:
   s3data:
