@@ -13,6 +13,12 @@ tests:
         values: 1000+60x200
       - series: crm_watermark_timestamp_seconds{job="crm_pipeline",kind="load"}
         values: 1000x200
+    promql_expr_test:
+      - expr: crm:watermark_lag_seconds
+        eval_time: 10m
+        exp_samples:
+          - labels: crm:watermark_lag_seconds
+            value: 600
     alert_rule_test:
       - eval_time: 100m
         alertname: CrmWatermarkLagHigh

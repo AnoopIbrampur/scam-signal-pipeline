@@ -5,6 +5,12 @@
 # the alert goes quiet. That's the silent-failure pattern again, so each key input also has
 # an "is it missing?" rule.
 groups:
+  # Recording rule: compute the lag once, as a named metric the alert and dashboard both use.
+  - name: crm_pipeline_recording
+    rules:
+      - record: crm:watermark_lag_seconds
+        expr: max(crm_source_now_timestamp_seconds) - max(crm_watermark_timestamp_seconds)
+
   - name: crm_pipeline
     rules:
       # Freshness: how far the warehouse is behind the SOURCE's clock. In wall-clock mode the
@@ -12,7 +18,7 @@ groups:
       # source clock keeps moving). Production would use time() instead of the source clock;
       # here the mock's simulated clock lets the incident demo fast-forward hours.
       - alert: CrmWatermarkLagHigh
-        expr: max(crm_source_now_timestamp_seconds) - max(crm_watermark_timestamp_seconds) > 7200
+        expr: crm:watermark_lag_seconds > 7200
         for: 1m
         labels:
           severity: page

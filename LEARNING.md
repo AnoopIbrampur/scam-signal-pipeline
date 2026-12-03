@@ -1047,7 +1047,7 @@ missing?" rules: `CrmWatermarkMetricMissing` (`absent(...)` for 10 min) and
 persistence), `CrmWatermarkMetricMissing` went to pending within a minute, as designed.
 
 ### Freshness is measured against the source's clock
-`CrmWatermarkLagHigh`: source "now" minus the watermark > 2 h for 1 min.
+`CrmWatermarkLagHigh`: `crm:watermark_lag_seconds` (a recording rule: source "now" minus the watermark) > 2 h for 1 min. The recording rule gives the lag a name that the alert and both dashboard panels share.
 - **What "source now" is:** the mock CRM exposes its clock as `crm_source_now_timestamp_seconds`.
   In wall-clock mode that's real time, so a dead scheduler is still caught: nothing pushes, the
   clock keeps moving, the lag grows.

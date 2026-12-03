@@ -37,7 +37,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max(crm_source_now_timestamp_seconds) - max(crm_watermark_timestamp_seconds)",
+          "expr": "crm:watermark_lag_seconds",
           "legendFormat": "",
           "instant": true,
           "range": false,
@@ -669,7 +669,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max(crm_source_now_timestamp_seconds) - max(crm_watermark_timestamp_seconds)",
+          "expr": "crm:watermark_lag_seconds",
           "legendFormat": "lag",
           "instant": false,
           "range": true,
