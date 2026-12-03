@@ -146,7 +146,13 @@ def run_hour(hour: datetime, extra_env: dict[str, str] | None = None) -> str:
     res = airflow("dags", "test", DAG, logical.isoformat(), env={**BASE_ENV, **(extra_env or {})})
     # The run's final state from Airflow's own database. (Grepping the test output for
     # "state=success" is wrong: every task that succeeded prints that too.)
-    out = airflow("dags", "list-runs", DAG, "-o", "json").stdout
+    window = (
+        "-s",
+        (logical - timedelta(minutes=1)).isoformat(),
+        "-e",
+        (logical + timedelta(minutes=1)).isoformat(),
+    )  # filter, so a long run history can't push this run off the list
+    out = airflow("dags", "list-runs", DAG, *window, "-o", "json").stdout
     runs = json.loads(out[out.find("[") :]) if "[" in out else []
     for run in runs:
         if run["logical_date"] == logical.isoformat():
@@ -180,11 +186,32 @@ def fresh_sandbox() -> tuple[psycopg.Connection, S3Store]:
 
 
 def main_fingerprint() -> tuple:
-    """Enough of the main warehouse's state to prove a demo didn't write to it."""
+    """Enough of the main warehouse's state to prove a demo didn't write to it. On a fresh clone
+    the tables may not exist yet (the first load creates them): that's a state too."""
     with psycopg.connect(MAIN_DSN) as c:
+        if c.execute("SELECT to_regclass('ops.load_runs')").fetchone()[0] is None:
+            return ("no ops schema yet",)
         runs = c.execute("SELECT count(*), max(started_at) FROM ops.load_runs").fetchone()
         state = c.execute("SELECT * FROM ops.pipeline_state ORDER BY 1").fetchall()
     return runs, state
+
+
+def wait_for_main_runs(timeout_s: int = 1800) -> None:
+    """Pausing stops NEW runs, not one already going. A demo moves the shared mock CRM's clock,
+    so it must not start while a scheduled or backfill run of the main DAG is in flight."""
+    t0 = time.monotonic()
+    while True:
+        busy = []
+        for state in ("queued", "running"):
+            out = airflow("dags", "list-runs", DAG, "--state", state, "-o", "json").stdout
+            runs = json.loads(out[out.find("[") :]) if "[" in out else []
+            busy += [r["run_id"] for r in runs if not r["run_id"].startswith("manual__")]
+        if not busy:
+            return
+        if time.monotonic() - t0 > timeout_s:
+            raise RuntimeError(f"main DAG runs still in flight after {timeout_s} s: {busy}")
+        say(f"   waiting for the main DAG's run(s) in flight to finish: {busy}")
+        time.sleep(20)
 
 
 def watermark(conn: psycopg.Connection) -> datetime | None:
@@ -332,6 +359,7 @@ def demo_session(name: str) -> Iterator[None]:
     chaos_before = crm_state()["chaos"]
     if not was_paused:
         airflow("dags", "pause", DAG)
+    wait_for_main_runs()
     # deterministic source: no random 500s, no rate limit (the client handles those; not the point)
     crm_config(fail_rate=0.0, rate_limit_rps=0.0, outage=False, schema_version=1)
     try:
