@@ -22,6 +22,13 @@ x-airflow-env: &airflow-env
   AWS_DEFAULT_REGION: us-east-1
   WAREHOUSE_DSN: postgresql://warehouse:warehouse@postgres:5432/warehouse
   PUSHGATEWAY_URL: http://pushgateway:9091
+  RAW_BUCKET: raw
+  # DAG settings. CRM_DAG_START_DATE comes from .env (`make up` writes it on first setup).
+  CRM_DAG_START_DATE: ${CRM_DAG_START_DATE:-2026-12-03T06:00:00+00:00}
+  CRM_MAX_ATTEMPTS: ${CRM_MAX_ATTEMPTS:-4}          # HTTP retries inside one task try
+  DAGRUN_DEADLINE_MINUTES: ${DAGRUN_DEADLINE_MINUTES:-45}
+  MAX_STALENESS_HOURS: ${MAX_STALENESS_HOURS:-2}
+  SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}         # empty = no Slack alerts
 
 services:
   postgres:

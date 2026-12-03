@@ -1,4 +1,5 @@
-.PHONY: help up down clean ps logs test lint format land show load reprocess full-reload state psql star benchmark-load benchmark-queries demo-silent-failure demo-schema-drift benchmark
+.PHONY: help up down clean ps logs test lint format land show load reprocess full-reload state psql star benchmark-load benchmark-queries \
+	demo-silent-failure demo-schema-drift benchmark dag-check dag-test init-watermark unpause pause runs rerun-hour backfill
 
 # Local-dev settings for commands run on the host (compose sets the same inside containers).
 export CRM_API_URL ?= http://localhost:8000
@@ -13,7 +14,7 @@ export PYTHONPATH := .
 help:  ## List targets
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-22s %s\n", $$1, $$2}'
 
-up:  ## Build and start every service, wait until all are healthy
+up: .env  ## Build and start every service, wait until all are healthy
 	docker compose up -d --build --wait
 	@echo ""
 	@echo "  Mock CRM API   http://localhost:8000/docs"
@@ -70,6 +71,43 @@ star:  ## Rebuild the star schema from core
 
 psql:  ## Open a SQL shell on the warehouse
 	docker compose exec postgres psql -U warehouse -d warehouse
+
+ENV_SCRIPT = from datetime import datetime, timedelta, UTC; \
+	n = datetime.now(UTC).replace(minute=0, second=0, microsecond=0) - timedelta(hours=3); \
+	print(f'CRM_DAG_START_DATE={n.isoformat()}')
+
+.env:  ## First setup only: the DAG's start date, 3 hours ago (fixed from then on)
+	@python3 -c "$(ENV_SCRIPT)" > .env
+	@cat .env
+
+AIRFLOW = docker compose exec -T airflow airflow
+DAG = crm_customers_hourly
+
+dag-check:  ## Parse the DAG inside Airflow and show any import errors
+	$(AIRFLOW) dags list-import-errors
+	$(AIRFLOW) tasks list $(DAG)
+
+dag-test:  ## Run one hour in-process, no scheduler: make dag-test HOUR=2026-12-03T06:00:00+00:00
+	$(AIRFLOW) dags test $(DAG) $(HOUR)
+
+init-watermark:  ## Hand off from a full reload: start the watermark at core's newest row
+	uv run python -m pipeline.cli init-watermark
+
+unpause:  ## Let the scheduler run the DAG (and catch up from its start date)
+	$(AIRFLOW) dags unpause $(DAG)
+
+pause:  ## Stop scheduling new runs
+	$(AIRFLOW) dags pause $(DAG)
+
+runs:  ## Recent DAG runs and their data intervals
+	$(AIRFLOW) dags list-runs $(DAG) -o table
+
+rerun-hour:  ## Clear one run so it runs again: make rerun-hour HOUR=2026-12-03T07:00:00+00:00
+	$(AIRFLOW) tasks clear $(DAG) -s $(HOUR) -e $(HOUR) -y
+
+backfill:  ## Re-run a range of hours: make backfill FROM=... TO=...
+	$(AIRFLOW) backfill create --dag-id $(DAG) --from-date $(FROM) --to-date $(TO) \
+		--reprocess-behavior completed
 
 demo-silent-failure:  ## Reproduce incident 1 (Phase 8)
 	@echo "Not built yet: arrives in Phase 8."

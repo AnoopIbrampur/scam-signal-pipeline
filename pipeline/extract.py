@@ -27,7 +27,8 @@ from tenacity import (
     RetryCallState,
     retry_if_exception_type,
     stop_after_attempt,
-    wait_exponential_jitter,
+    wait_exponential,
+    wait_random,
 )
 
 log = logging.getLogger(__name__)
@@ -48,7 +49,10 @@ class PermanentAPIError(Exception):
 
 RETRYABLE = (TransientAPIError, httpx.TransportError)  # TransportError covers timeouts too
 
-_backoff = wait_exponential_jitter(multiplier=0.5, max=30, jitter=0.5)
+# 0.5s, 1s, 2s, 4s ... capped at 30s, plus up to 0.5s of random jitter so many clients don't
+# retry in lockstep. (Built from two old, stable pieces rather than wait_exponential_jitter,
+# whose arguments changed between tenacity versions: Airflow's constraints pin an older one.)
+_backoff = wait_exponential(multiplier=0.5, max=30) + wait_random(0, 0.5)
 
 
 def wait_for_retry(state: RetryCallState) -> float:

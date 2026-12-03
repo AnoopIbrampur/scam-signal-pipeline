@@ -91,12 +91,22 @@ def main() -> None:
     fr.add_argument("--since", required=True)
     fr.add_argument("--until", required=True)
     sub.add_parser("state", help="show the watermark and recent runs")
+    sub.add_parser(
+        "init-watermark", help="after a full reload: set the watermark to core's newest row"
+    )
     args = p.parse_args()
 
-    if args.cmd in ("load", "reprocess", "full-reload", "state"):
+    if args.cmd in ("load", "reprocess", "full-reload", "state", "init-watermark"):
         conn = wh.connect()
         wh.apply_schema(conn)
-        if args.cmd == "state":
+        if args.cmd == "init-watermark":
+            newest = conn.execute("SELECT MAX(updated_at) FROM core.customer_interactions")
+            value = newest.fetchone()[0]
+            if value is None:
+                print("core is empty: nothing to hand off; the first run starts at its own hour")
+            else:
+                print(f"watermark: {wh.advance_watermark(conn, value, 'init-watermark')}")
+        elif args.cmd == "state":
             print_state(conn)
         elif args.cmd == "full-reload":
             t0 = time.perf_counter()
