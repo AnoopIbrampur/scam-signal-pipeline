@@ -1,0 +1,255 @@
+"""Incremental load against a real Postgres: upsert, idempotency, watermark safety.
+
+Uses a throwaway database `warehouse_test` on the compose Postgres (skipped if it isn't up).
+"""
+
+import os
+from datetime import UTC, datetime, timedelta
+
+import httpx
+import psycopg
+import pytest
+
+from mock_crm.app import create_app
+from mock_crm.generate import generate
+from pipeline import warehouse as wh
+from pipeline.contract import ContractViolation
+from pipeline.extract import CrmClient
+from pipeline.incremental import RunConfig, extraction_window, full_reload, run_hour
+from pipeline.storage import MemoryStore
+
+ADMIN_DSN = os.getenv("TEST_PG_ADMIN_DSN", "postgresql://postgres:postgres@localhost:5434/postgres")
+TEST_DSN = os.getenv(
+    "TEST_WAREHOUSE_DSN", "postgresql://warehouse:warehouse@localhost:5434/warehouse_test"
+)
+ANCHOR = datetime(2025, 7, 15)
+DAY_START = datetime(2025, 7, 14, tzinfo=UTC)
+
+
+def pg_available():
+    try:
+        with psycopg.connect(ADMIN_DSN, autocommit=True, connect_timeout=2) as c:
+            if not c.execute("SELECT 1 FROM pg_database WHERE datname='warehouse_test'").fetchone():
+                c.execute("CREATE DATABASE warehouse_test OWNER warehouse")
+        return True
+    except Exception:
+        return False
+
+
+pytestmark = pytest.mark.skipif(not pg_available(), reason="Postgres not running (make up)")
+
+
+@pytest.fixture
+def conn():
+    c = wh.connect(TEST_DSN)
+    for schema in ("staging", "core", "ops"):
+        c.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+    wh.apply_schema(c)
+    yield c
+    c.close()
+
+
+@pytest.fixture(scope="module")
+def db(tmp_path_factory):
+    path = tmp_path_factory.mktemp("crm") / "crm.sqlite"
+    generate(path, 6000, seed=5, history_days=2, future_days=1, anchor=ANCHOR)
+    return path
+
+
+@pytest.fixture
+def api(db, monkeypatch):
+    for var in ("FAIL_RATE", "RATE_LIMIT_RPS", "SCHEMA_VERSION", "OUTAGE", "LATENCY_MS"):
+        monkeypatch.delenv(var, raising=False)
+    return create_app(db, seed=2)
+
+
+def client(api):
+    return CrmClient("http://crm", transport=httpx.ASGITransport(app=api), page_size=500)
+
+
+def at(api, when):
+    api.state.clock.set(when.replace(tzinfo=None))
+
+
+def row(i, updated="2025-07-15 10:00:00", **kw):
+    r = {
+        "record_id": f"rec_{i:09d}",
+        "customer_id": "cus_1",
+        "customer_phone": "+1-000-555-0000",
+        "channel": "chat",
+        "agent_id": "agt_1",
+        "region": "west",
+        "message_length": 10,
+        "num_links": 0,
+        "contains_payment_request": False,
+        "account_age_days": 5,
+        "reported_by_customer": False,
+        "is_scam": False,
+        "created_at": datetime(2025, 7, 15, 9, tzinfo=UTC),
+        "updated_at": datetime.fromisoformat(updated).replace(tzinfo=UTC),
+    }
+    return {**r, **kw}
+
+
+def merge_rows(conn, rows, run_id="t"):
+    with conn.transaction():
+        wh.load_staging(conn, rows, run_id)
+        return wh.merge(conn)
+
+
+def target(conn):
+    return conn.execute(
+        "SELECT record_id, updated_at, message_length FROM core.customer_interactions ORDER BY 1"
+    ).fetchall()
+
+
+# ------------------------------------------------------------------ MERGE semantics
+
+
+def test_upsert_updates_instead_of_duplicating(conn):
+    merge_rows(conn, [row(1), row(2)])
+    counts = merge_rows(conn, [row(1, "2025-07-15 12:00:00", message_length=99), row(3)])
+    assert (counts.inserted, counts.updated, counts.unchanged) == (1, 1, 0)
+    assert [(r[0], r[2]) for r in target(conn)] == [
+        ("rec_000000001", 99),
+        ("rec_000000002", 10),
+        ("rec_000000003", 10),
+    ]
+
+
+def test_same_batch_twice_is_a_no_op(conn):
+    merge_rows(conn, [row(1), row(2)])
+    before = target(conn)
+    counts = merge_rows(conn, [row(1), row(2)])
+    assert (counts.inserted, counts.updated, counts.unchanged) == (0, 0, 2)
+    assert target(conn) == before
+
+
+def test_older_version_never_overwrites_newer(conn):
+    merge_rows(conn, [row(1, "2025-07-15 12:00:00", message_length=99)])
+    counts = merge_rows(conn, [row(1, "2025-07-15 10:00:00", message_length=1)])
+    assert counts.unchanged == 1
+    assert target(conn)[0][2] == 99
+
+
+def test_duplicates_inside_one_batch_keep_the_newest(conn):
+    counts = merge_rows(
+        conn,
+        [
+            row(1, "2025-07-15 10:00:00", message_length=1),
+            row(1, "2025-07-15 11:00:00", message_length=2),
+        ],
+    )
+    assert counts.batch_duplicates == 1 and counts.inserted == 1
+    assert target(conn)[0][2] == 2
+
+
+# ------------------------------------------------------------------ watermark
+
+
+def test_watermark_never_moves_backwards(conn):
+    late = datetime(2025, 7, 15, 12, tzinfo=UTC)
+    wh.advance_watermark(conn, late, "a")
+    assert wh.advance_watermark(conn, late - timedelta(hours=5), "b") == late
+
+
+def test_extraction_window_uses_watermark_minus_lookback():
+    hour = datetime(2025, 7, 15, 10, tzinfo=UTC)
+    cfg = RunConfig(lookback=timedelta(minutes=15))
+    assert extraction_window(None, hour, cfg) == (
+        hour - timedelta(minutes=15),
+        hour + timedelta(hours=1),
+    )
+    wm = datetime(2025, 7, 15, 6, 40, tzinfo=UTC)  # 3 hours behind: catch up from there
+    assert extraction_window(wm, hour, cfg)[0] == datetime(2025, 7, 15, 6, 25, tzinfo=UTC)
+
+
+def test_failed_merge_does_not_advance_watermark(conn, api, monkeypatch):
+    store = MemoryStore()
+    at(api, DAY_START + timedelta(hours=2))
+    run_hour(DAY_START, store=store, conn=conn, client=client(api))
+    wm = wh.get_watermark(conn)
+    rows_before = len(target(conn))
+
+    def boom(conn):
+        raise RuntimeError("warehouse went away mid-MERGE")
+
+    monkeypatch.setattr(wh, "merge", boom)
+    with pytest.raises(RuntimeError):
+        run_hour(DAY_START + timedelta(hours=1), store=store, conn=conn, client=client(api))
+    assert wh.get_watermark(conn) == wm
+    assert len(target(conn)) == rows_before  # staging rolled back with the failed transaction
+    status = conn.execute(
+        "SELECT status, error FROM ops.load_runs ORDER BY started_at DESC"
+    ).fetchone()
+    assert status[0] == "failed" and "mid-MERGE" in status[1]
+
+
+def test_empty_batch_leaves_watermark_alone(conn, api):
+    store = MemoryStore()
+    at(api, DAY_START + timedelta(hours=2))
+    run_hour(DAY_START, store=store, conn=conn, client=client(api))
+    wm = wh.get_watermark(conn)
+    api.state.chaos.outage = True
+    api.state.chaos.return_empty_on_error = True  # the silent trap: 200 OK, no data
+    s = run_hour(DAY_START + timedelta(hours=1), store=store, conn=conn, client=client(api))
+    assert s.extracted == 0
+    assert wh.get_watermark(conn) == wm  # didn't jump to the window end
+
+
+def test_schema_drift_fails_loudly_and_loads_nothing(conn, api):
+    store = MemoryStore()
+    at(api, DAY_START + timedelta(hours=2))
+    run_hour(DAY_START, store=store, conn=conn, client=client(api))
+    wm, rows_before = wh.get_watermark(conn), len(target(conn))
+    api.state.chaos.schema_version = 2
+    with pytest.raises(ContractViolation):
+        run_hour(DAY_START + timedelta(hours=1), store=store, conn=conn, client=client(api))
+    assert wh.get_watermark(conn) == wm
+    assert len(target(conn)) == rows_before
+    quarantined = [k for k in store.list("quarantine/") if k.endswith(".jsonl.gz")]
+    assert quarantined  # the evidence is saved
+
+
+# ------------------------------------------------------------------ end to end
+
+
+def test_rerunning_an_hour_changes_nothing(conn, api):
+    store = MemoryStore()
+    at(api, DAY_START + timedelta(hours=3))
+    for h in range(3):
+        run_hour(DAY_START + timedelta(hours=h), store=store, conn=conn, client=client(api))
+    before = target(conn)
+    s = run_hour(DAY_START + timedelta(hours=1), store=store, conn=conn, client=client(api))
+    assert target(conn) == before
+    assert s.counts.inserted == 0 and s.counts.updated == 0
+
+
+def test_hourly_incremental_equals_full_reload(conn, api):
+    """24 hourly runs, each seeing the API at the end of its hour, must produce exactly the
+    same table as one full rebuild at the end of the day."""
+    store = MemoryStore()
+    for h in range(24):
+        hour = DAY_START + timedelta(hours=h)
+        at(api, hour + timedelta(hours=1))
+        run_hour(hour, store=store, conn=conn, client=client(api))
+    incremental = conn.execute(
+        "SELECT record_id, updated_at, is_scam, reported_by_customer, message_length "
+        "FROM core.customer_interactions ORDER BY 1"
+    ).fetchall()
+    unchanged = conn.execute("SELECT SUM(rows_unchanged) FROM ops.load_runs").fetchone()[0]
+
+    full_reload(
+        conn,
+        client(api),
+        since=DAY_START - timedelta(minutes=15),
+        until=DAY_START + timedelta(hours=24),
+    )
+    rebuilt = conn.execute(
+        "SELECT record_id, updated_at, is_scam, reported_by_customer, message_length "
+        "FROM core.customer_interactions ORDER BY 1"
+    ).fetchall()
+
+    assert len(incremental) > 1000
+    assert incremental == rebuilt
+    assert unchanged > 0  # the lookback overlap happened, and MERGE absorbed it

@@ -95,11 +95,12 @@ def land_batch(
     window_end: datetime,
     run_id: str | None = None,
     extract_stats: dict | None = None,
+    source: str = SOURCE,
 ) -> dict:
     """Write one run's records to the hour's partition and commit it. Returns the manifest."""
     records = list(records)
     run_id = run_id or new_run_id(logical_hour)
-    prefix = partition_prefix(logical_hour)
+    prefix = partition_prefix(logical_hour, source)
 
     # 1. part files: new names, so nothing the current manifest points at is overwritten
     files = []
@@ -120,7 +121,7 @@ def land_batch(
         )
 
     manifest = {
-        "source": SOURCE,
+        "source": source,
         "synthetic_data": True,
         "run_id": run_id,
         "logical_hour": floor_hour(logical_hour).isoformat(),
@@ -143,16 +144,18 @@ def land_batch(
     return manifest
 
 
-def read_manifest(store: ObjectStore, logical_hour: datetime) -> dict:
-    key = partition_prefix(logical_hour) + MANIFEST
+def read_manifest(store: ObjectStore, logical_hour: datetime, source: str = SOURCE) -> dict:
+    key = partition_prefix(logical_hour, source) + MANIFEST
     if not store.exists(key):
         raise NoBatchError(f"no committed batch at {key}")
     return json.loads(store.get(key))
 
 
-def read_batch(store: ObjectStore, logical_hour: datetime) -> tuple[dict, list[dict]]:
+def read_batch(
+    store: ObjectStore, logical_hour: datetime, source: str = SOURCE
+) -> tuple[dict, list[dict]]:
     """Read the committed batch for an hour: only the files its manifest lists, verified."""
-    manifest = read_manifest(store, logical_hour)
+    manifest = read_manifest(store, logical_hour, source)
     records: list[dict] = []
     for f in manifest["files"]:
         data = store.get(f["key"])
