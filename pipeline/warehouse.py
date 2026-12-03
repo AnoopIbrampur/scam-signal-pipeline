@@ -100,7 +100,14 @@ def merge(conn: psycopg.Connection) -> MergeCounts:
     cur = conn.execute((SQL_DIR / "merge_customer_interactions.sql").read_text())
     if cur.rowcount != inserted + updated:  # sanity check: our counts match what MERGE did
         raise RuntimeError(f"MERGE touched {cur.rowcount} rows, expected {inserted + updated}")
+    capture_first_seen(conn)
     return MergeCounts(staged, staged - distinct_ids, inserted, updated, unchanged)
+
+
+def capture_first_seen(conn: psycopg.Connection) -> None:
+    """Record the earliest version of each staged record (sql/warehouse/capture_first_seen.sql).
+    Called by merge(), inside the same transaction."""
+    conn.execute((SQL_DIR / "capture_first_seen.sql").read_text())
 
 
 # ---------------------------------------------------------------- watermark

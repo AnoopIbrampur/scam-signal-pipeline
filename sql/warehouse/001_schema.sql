@@ -48,6 +48,22 @@ CREATE TABLE IF NOT EXISTS core.customer_interactions (
 );
 CREATE INDEX IF NOT EXISTS ix_core_ci_updated_at ON core.customer_interactions (updated_at);
 
+-- First seen: the EARLIEST version of each record this warehouse ever received, for the fields
+-- that change after first contact. core.customer_interactions keeps only the newest version,
+-- which is right for reporting and wrong for training a model: a model scoring a new
+-- interaction only sees it as it was then (see scam_model/features.py, LEARNING.md Phase 9).
+-- Written in the same transaction as the MERGE. A later version never overwrites it; an
+-- EARLIER one does (a reprocess or backfill of an older hour arriving after a newer one).
+CREATE TABLE IF NOT EXISTS core.interaction_first_seen (
+    record_id                TEXT        PRIMARY KEY,
+    version_updated_at       TIMESTAMPTZ NOT NULL,   -- updated_at of the version captured
+    message_length           INTEGER     NOT NULL,
+    reported_by_customer     BOOLEAN     NOT NULL,
+    is_scam                  BOOLEAN     NOT NULL,   -- the label as first seen (it can change)
+    captured_at              TIMESTAMPTZ NOT NULL,   -- when we wrote it (the load, not the CRM)
+    _run_id                  TEXT        NOT NULL
+);
+
 -- Watermark: the newest updated_at that has been durably loaded, per source.
 CREATE TABLE IF NOT EXISTS ops.pipeline_state (
     source          TEXT        PRIMARY KEY,
