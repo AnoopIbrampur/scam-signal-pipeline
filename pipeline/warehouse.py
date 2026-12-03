@@ -141,11 +141,29 @@ def advance_watermark(
 # ---------------------------------------------------------------- run log
 
 
+# Results of a previous attempt, cleared when a run (re)starts so a retry can't show stale counts.
+RESULT_COLUMNS = (
+    "window_start",
+    "window_end",
+    "rows_extracted",
+    "rows_valid",
+    "rows_quarantined",
+    "rows_inserted",
+    "rows_updated",
+    "rows_unchanged",
+    "batch_duplicates",
+    "watermark_after",
+)
+
+
 def start_run(conn: psycopg.Connection, run_id: str, mode: str, **fields: object) -> None:
     """Record a run as running. An upsert: an Airflow retry re-starts the SAME run_id."""
     cols = ["run_id", "source", "mode", "status", *fields]
     vals = [run_id, SOURCE, mode, "running", *fields.values()]
-    updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in ["mode", *fields])
+    updates = ", ".join(
+        [f"{c} = EXCLUDED.{c}" for c in ["mode", *fields]]
+        + [f"{c} = NULL" for c in RESULT_COLUMNS if c not in fields]
+    )
     with conn.transaction():
         conn.execute(
             f"INSERT INTO ops.load_runs ({', '.join(cols)}) "

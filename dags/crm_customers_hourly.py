@@ -19,11 +19,13 @@ from datetime import datetime, timedelta
 
 from airflow.sdk import DAG, SyncCallback, get_current_context, task
 from airflow.sdk.definitions.deadline import DeadlineAlert, DeadlineReference
+from airflow.sdk.exceptions import AirflowFailException
 from airflow.timetables.interval import CronDataIntervalTimetable
 
 from pipeline import alerts, star
 from pipeline import tasks as t
 from pipeline import warehouse as wh
+from pipeline.contract import ContractViolation
 from pipeline.incremental import RunConfig
 from pipeline.storage import S3Store
 from pipeline.timeutil import parse_utc
@@ -132,7 +134,14 @@ with DAG(
 
     @task
     def validate(landed: dict) -> dict:
-        return t.validate(_store(), _hour(), _run_id(), RunConfig.from_env().max_quarantine_rate)
+        try:
+            return t.validate(
+                _store(), _hour(), _run_id(), RunConfig.from_env().max_quarantine_rate
+            )
+        except ContractViolation as exc:
+            # Retrying can't fix bad data: the same batch fails the same way every time.
+            # Fail now (no retries) so the alert goes out immediately, not 7 minutes later.
+            raise AirflowFailException(str(exc)) from exc
 
     @task
     def load_staging(checked: dict) -> int:

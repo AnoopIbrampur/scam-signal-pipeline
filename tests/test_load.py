@@ -325,11 +325,11 @@ def test_extract_retry_leaves_only_the_committed_attempts_files(conn, api):
 
 def test_start_run_is_an_upsert_for_retries(conn):
     wh.start_run(conn, "same", "airflow")
-    wh.finish_run(conn, "same", "failed", error="boom")
+    wh.finish_run(conn, "same", "failed", error="boom", rows_extracted=5)
     wh.start_run(conn, "same", "airflow")  # Airflow retry: same run id
     assert conn.execute(
-        "SELECT status, error, finished_at FROM ops.load_runs WHERE run_id='same'"
-    ).fetchone() == ("running", None, None)
+        "SELECT status, error, finished_at, rows_extracted FROM ops.load_runs WHERE run_id='same'"
+    ).fetchone() == ("running", None, None, None)
 
 
 def test_load_run_id_is_stable_per_dag_run():
